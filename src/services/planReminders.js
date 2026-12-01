@@ -7,7 +7,12 @@ import { isPushConfigured } from '../utils/push.js';
 
 const LOW_PRINTS = 10;
 
+// Pricing switch (same as the app's src/lib/features.js). TEMPORARILY OFF: no plan / print reminders are sent
+// or added to the notification bell. Set PRICING_ENABLED=true in .env (or on Vercel) to switch it back on.
+export const PRICING_ENABLED = String(process.env.PRICING_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+
 export function reminderFor(quota) {
+    if (!PRICING_ENABLED) return null;
     if (quota.planType === 'time' && quota.expiresAt) {
         const end = String(quota.expiresAt).slice(0, 10);
         const d = Number(quota.daysRemaining);

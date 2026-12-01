@@ -96,7 +96,21 @@ export default class Catalog {
             canonicalType === 'hotel_food'
         );
 
-        const rows = await query(sql, params);
+        // Newest products first: a batch added later (e.g. a new brand's range) comes before the older catalog.
+        // Within a day's batch the barcode order is kept, so products added together stay together.
+        const dayOf = (v) => {
+            const d = v ? new Date(v) : null;
+            return d && !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : '';
+        };
+        const rows = [...((await query(sql, params)) || [])].sort((a, b) => {
+            const da = dayOf(a.created_at);
+            const db = dayOf(b.created_at);
+            if (da !== db) return da < db ? 1 : -1;
+            const ba = String(a.barcode || '');
+            const bb = String(b.barcode || '');
+            if (ba !== bb) return ba < bb ? -1 : 1;
+            return String(a.name || '').localeCompare(String(b.name || ''));
+        });
         return (rows || []).map(r => ({
             id: r.id,
             name: r.name,
