@@ -9,7 +9,8 @@ const LOW_PRINTS = 10;
 
 // Pricing switch (same as the app's src/lib/features.js). TEMPORARILY OFF: no plan / print reminders are sent
 // or added to the notification bell. Set PRICING_ENABLED=true in .env (or on Vercel) to switch it back on.
-export const PRICING_ENABLED = String(process.env.PRICING_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+import { PRICING_ENABLED } from '../utils/features.js';
+export { PRICING_ENABLED };
 
 export function reminderFor(quota) {
     if (!PRICING_ENABLED) return null;

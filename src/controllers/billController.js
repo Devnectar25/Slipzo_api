@@ -10,6 +10,7 @@ import TableBill from '../models/TableBill.js';
 import Inventory, { isInventoryType } from '../models/Inventory.js';
 import Notification from '../models/Notification.js';
 import PrintLock, { billKey, tableKey, cleanHolder } from '../models/PrintLock.js';
+import { PRICING_ENABLED } from '../utils/features.js';
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
 
@@ -362,7 +363,7 @@ export const claimPrint = async (req, res, next) => {
         ]);
         // a bill that has not printed yet takes its items out of stock when it prints
         const stock = !printed && isInventoryType(shop?.business_type) ? await Inventory.needsFor(req.user.id, bill.items) : [];
-        const result = await PrintLock.claim(req.user.id, billKey(billId), { holder, device, credit: req.body.credit !== false, quota, stock });
+        const result = await PrintLock.claim(req.user.id, billKey(billId), { holder, device, credit: PRICING_ENABLED && req.body.credit !== false, quota, stock });
         if (!result.ok) return res.status(result.status).json(result.body);
 
         // read again after the claim: another device may have finished printing it a moment ago
