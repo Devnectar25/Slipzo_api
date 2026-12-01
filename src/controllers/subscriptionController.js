@@ -3,6 +3,7 @@ import PrintLedger, { cleanPrintId } from '../models/PrintLedger.js';
 import { v4 as uuidv4 } from 'uuid';
 import PrintLock, { billKey, cleanHolder } from '../models/PrintLock.js';
 import { query } from '../config/database.js';
+import { PRICING_ENABLED } from '../utils/features.js';
 import { priceForPrints, MIN_PRINTS, MAX_PRINTS } from '../utils/pricing.js';
 import { verifyPayment, verifyRazorpaySignature, paymentsConfigured, unverifiedPaymentsAllowed, createOrder } from '../utils/razorpay.js';
 
@@ -241,9 +242,10 @@ export const claimOnboardingReward = async (req, res, next) => {
       });
     }
 
-    // Setup cannot be finished before a pack has been bought (this is what keeps the plan step from being skipped)
+    // Setup cannot be finished before a pack has been bought (this is what keeps the plan step from being skipped).
+    // Pricing switched off (utils/features.js): no plan is needed.
     const before = await Subscription.getQuotaByUserId(userId);
-    if (before.isFreeTier) {
+    if (PRICING_ENABLED && before.isFreeTier) {
       return res.status(402).json({ detail: 'Please choose a plan before finishing setup.', code: 'PLAN_REQUIRED' });
     }
 
@@ -278,6 +280,10 @@ export const consumePrint = async (req, res, next) => {
     }
 
     const currentQuota = await Subscription.getQuotaByUserId(userId);
+    // Pricing switched off (utils/features.js): printing uses no credit and is never refused
+    if (!PRICING_ENABLED) {
+      return res.json({ success: true, counted: false, pricing: 'off', quota: currentQuota });
+    }
     // late: this print already came out, but its report could not reach the server then. It is counted either way.
     const late = req.body?.late === true;
     if (currentQuota.printsRemaining <= 0 && !late && !cleanPrintId(req.body?.print_id)) {
