@@ -127,7 +127,7 @@ export const updateShop = async (req, res, next) => {
     }
 
     // payment modes the shop takes (shown on the bill, stored as "Cash,UPI") and the UPI ID for the payment QR code
-    if (req.body.payment_modes !== undefined || req.body.default_payment_mode !== undefined || req.body.upi_id !== undefined) {
+    if (req.body.payment_modes !== undefined || req.body.default_payment_mode !== undefined || req.body.upi_id !== undefined || req.body.split_payment !== undefined) {
       const current = await Shop.findByUserId(req.user.id);
       Object.assign(updates, paymentFieldsFromBody(req.body, current));
     }

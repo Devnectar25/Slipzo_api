@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne, insert, update } from '../config/database.js';
-import { parsePaymentModes, pickDefaultPaymentMode, normalizeUpiId } from '../utils/paymentModes.js';
+import { parsePaymentModes, pickDefaultPaymentMode, normalizeUpiId, splitPaymentOn } from '../utils/paymentModes.js';
 import { flag } from '../utils/gst.js';
 
 export default class Shop {
@@ -23,7 +23,9 @@ export default class Shop {
         this.table_count = Number(data.table_count || 10);
         // payment modes shown on this shop's bills (all of them until the owner chooses) and the one picked first
         this.payment_modes = parsePaymentModes(data.payment_modes);
-        this.default_payment_mode = pickDefaultPaymentMode(data.default_payment_mode, this.payment_modes);
+        // 1: bills offer "Split / Coupon" (part cash, part UPI...); 0: the owner turned it off
+        this.split_payment = splitPaymentOn(data.payment_modes) ? 1 : 0;
+        this.default_payment_mode = pickDefaultPaymentMode(data.default_payment_mode, this.payment_modes, this.split_payment === 1);
         // UPI ID the payment QR code on bills is made from
         this.upi_id = normalizeUpiId(data.upi_id);
         // GST: products carry a GST % (added to their price) / bills show the GST breakdown

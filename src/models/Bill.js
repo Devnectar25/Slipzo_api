@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { normalizeUnit, roundQty } from '../utils/units.js';
 import { normalizeGstRate } from '../utils/gst.js';
+import { parseSplitPayment } from '../utils/paymentModes.js';
 import { query, queryOne, insert, beginTransaction } from '../config/database.js';
 import { generateBillNumber, calculateBillTotals } from '../utils/helpers.js';
 import RestaurantTable from './RestaurantTable.js';
@@ -308,8 +309,9 @@ export default class Bill {
         }
 
         if (payment_mode && payment_mode !== 'All') {
-            baseSql += ` AND payment_mode = ?`;
-            params.push(payment_mode);
+            // a split bill ("Cash 2000 + UPI 3000") shows under each mode it used
+            baseSql += ` AND (payment_mode = ? OR (payment_mode LIKE '%+%' AND (payment_mode LIKE ? OR payment_mode LIKE ?)))`;
+            params.push(payment_mode, `${payment_mode} %`, `% ${payment_mode} %`);
         }
 
         const loadItemsForBills = async (billsList) => {
@@ -433,12 +435,18 @@ export default class Bill {
         const total = list.reduce((s, b) => s + Number(b.total || 0), 0);
         const of = (kind) => list.filter((b) => b.kind === kind);
         const modes = new Map();
+        const addMode = (mode, amount) => {
+            const m = modes.get(mode) || { mode, count: 0, total: 0 };
+            m.count++; m.total += amount;
+            modes.set(mode, m);
+        };
         for (const b of list) {
             const raw = String(b.payment_mode || 'Cash').trim();
+            // a split bill: each part goes to its own mode (the bill counts once in each)
+            const split = parseSplitPayment(raw);
+            if (split) { split.forEach((p) => addMode(p.mode, p.amount)); continue; }
             const mode = /upi|gpay|phonepe|paytm/i.test(raw) ? 'UPI' : /card/i.test(raw) ? 'Card' : /cash/i.test(raw) || !raw ? 'Cash' : raw;
-            const m = modes.get(mode) || { mode, count: 0, total: 0 };
-            m.count++; m.total += Number(b.total || 0);
-            modes.set(mode, m);
+            addMode(mode, Number(b.total || 0));
         }
         const itemRows = (items || []).map((it) => ({ name: it.name, qty: r2(it.qty), amount: r2(it.amount) }));
         return {
