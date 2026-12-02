@@ -4,12 +4,15 @@ import jwt from 'jsonwebtoken';
 import { adminAuthMiddleware, adminCan, superAdminOnly, forgetSubAdmin, forgetSuperAdmin } from '../middleware/adminAuth.js';
 import SubAdmin, { ADMIN_PAGES } from '../models/SubAdmin.js';
 import AdminProfile from '../models/AdminProfile.js';
-import { query, queryOne, supabase, isPostgres } from '../config/database.js';
+import { query, queryOne, supabase, isPostgres, beginTransaction } from '../config/database.js';
 import ContactSubmission from '../models/ContactSubmission.js';
 import MenuItem from '../models/MenuItem.js';
 import { getAdminPlans, createPlan, updatePlan, deletePlan } from '../controllers/planController.js';
 import Push from '../models/Push.js';
 import ErrorLog from '../models/ErrorLog.js';
+import Shop from '../models/Shop.js';
+import { updateShop } from '../controllers/shopController.js';
+import { clearUserAuthCache, clearStaffCache } from '../middleware/auth.js';
 import { isPushConfigured } from '../utils/push.js';
 import { getJwtSecret, getAdminCookieOptions, adminLoginLimiter } from '../config/security.js';
 import { processUploadImage, sanitizeAssetUrl } from '../utils/imageUpload.js';
@@ -1082,6 +1085,102 @@ router.put('/plans/:id', adminAuthMiddleware, adminCan('plans'), updatePlan);
 router.delete('/plans/:id', adminAuthMiddleware, adminCan('plans'), deletePlan);
 
 // Grant Print Credits to User Shop
+// ==========================================
+// SUPER ADMIN: VIEW / EDIT A USER'S SHOP DETAILS
+// ==========================================
+// The shop as the owner sees it in Shop settings
+router.get('/users/:id/shop', adminAuthMiddleware, superAdminOnly, async (req, res, next) => {
+    try {
+        const shop = await Shop.findByUserId(req.params.id);
+        if (!shop) return res.status(404).json({ detail: 'This user has not set up a shop yet' });
+        return res.json(shop);
+    } catch (err) {
+        next(err);
+    }
+});
+
+// Saves shop details for the user, with exactly the checks the owner's own Shop settings use (shopController.updateShop)
+router.put('/users/:id/shop', adminAuthMiddleware, superAdminOnly, async (req, res, next) => {
+    try {
+        const rows = await query('SELECT id, name, username FROM users WHERE id = ? LIMIT 1', [req.params.id]);
+        const owner = rows && rows[0];
+        if (!owner) return res.status(404).json({ detail: 'User not found' });
+        console.log(`🛠️ Super admin ${req.admin?.email || req.admin?.id || ''} updated the shop of user ${owner.id}`);
+        // updateShop works on req.user's shop: hand it the owner (only body and user are read)
+        return updateShop({ body: req.body || {}, user: { id: owner.id, name: owner.name, username: owner.username } }, res, next);
+    } catch (err) {
+        next(err);
+    }
+});
+
+// ==========================================
+// SUPER ADMIN: DELETE A WHOLE ACCOUNT (user, shop and all their data)
+// ==========================================
+// Tables that hold the user's id WITHOUT a cascading foreign key, cleared by hand first. The rest (bills and their
+// items, products, menu, shop, tables, saved/print bills, customers, sessions, subscriptions, templates, small_business,
+// user_menu_items) go with the user row through ON DELETE CASCADE.
+const ACCOUNT_LINKED_TABLES = [
+    'stock_movements', 'table_open_bills', 'push_tokens', 'push_log', 'user_notifications', 'notification_state',
+    'print_locks', 'print_events', 'clothing_garments', 'hotel_food'
+];
+
+const tableExists = async (name) => {
+    if (!isPostgres()) return true;
+    const row = await queryOne(`SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?`, [name]);
+    return Boolean(row);
+};
+
+router.delete('/users/:id', adminAuthMiddleware, superAdminOnly, async (req, res, next) => {
+    const userId = String(req.params.id || '');
+    try {
+        const owner = await queryOne('SELECT id, name, email FROM users WHERE id = ? LIMIT 1', [userId]);
+        if (!owner) return res.status(404).json({ detail: 'User not found' });
+
+        // the admin types the shop name (or the user's name when there is no shop) to confirm
+        const shop = await queryOne('SELECT name FROM shops WHERE user_id = ? LIMIT 1', [userId]).catch(() => null);
+        const expected = String(shop?.name || owner.name || '').trim().toLowerCase();
+        const typed = String(req.body?.confirm || '').trim().toLowerCase();
+        if (!expected || typed !== expected) {
+            return res.status(400).json({ detail: 'Type the shop name exactly to confirm the delete' });
+        }
+
+        const tables = [];
+        for (const t of ACCOUNT_LINKED_TABLES) if (await tableExists(t)) tables.push(t);
+        const hasStaff = await tableExists('shop_staff');
+        const hasContacts = await tableExists('contact_submissions');
+        const workers = hasStaff
+            ? await query('SELECT worker_user_id FROM shop_staff WHERE owner_user_id = ? AND worker_user_id IS NOT NULL', [userId]).catch(() => [])
+            : [];
+
+        const tx = await beginTransaction();
+        try {
+            for (const t of tables) await tx.query(`DELETE FROM ${t} WHERE user_id = ?`, [userId]);
+            if (hasStaff) {
+                // staff invited to this shop, and this person's own staff places in other shops
+                await tx.query('DELETE FROM shop_staff WHERE owner_user_id = ? OR worker_user_id = ?', [userId, userId]);
+            }
+            // support messages are kept for the record, just no longer linked to the account
+            if (hasContacts) await tx.query('UPDATE contact_submissions SET user_id = NULL WHERE user_id = ?', [userId]);
+            const result = await tx.query('DELETE FROM users WHERE id = ?', [userId]);
+            if (!(result?.affectedRows || result?.changes)) throw new Error('The account could not be deleted');
+            await tx.commit();
+        } catch (err) {
+            await tx.rollback();
+            throw err;
+        } finally {
+            tx.release();
+        }
+
+        clearUserAuthCache(userId);
+        clearStaffCache(userId);
+        for (const w of workers || []) if (w?.worker_user_id) clearStaffCache(w.worker_user_id); // they lose this shop now
+        console.log(`🗑️ Super admin ${req.admin?.email || req.admin?.id || ''} deleted account ${userId} (${shop?.name || owner.name || ''})`);
+        return res.json({ detail: `Deleted ${shop?.name || owner.name || 'the account'} and all its data.`, userId });
+    } catch (err) {
+        next(err);
+    }
+});
+
 router.post('/users/:id/grant-prints', adminAuthMiddleware, adminCan('grant_credits'), async (req, res) => {
     try {
         const { printsToGrant } = req.body;
