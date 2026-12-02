@@ -14,6 +14,7 @@ import Shop from '../models/Shop.js';
 import { updateShop } from '../controllers/shopController.js';
 import { clearUserAuthCache, clearStaffCache } from '../middleware/auth.js';
 import { isPushConfigured } from '../utils/push.js';
+import { foldPaymentRows } from '../utils/paymentModes.js';
 import { getJwtSecret, getAdminCookieOptions, adminLoginLimiter } from '../config/security.js';
 import { processUploadImage, sanitizeAssetUrl } from '../utils/imageUpload.js';
 
@@ -518,7 +519,7 @@ router.get('/analytics', adminAuthMiddleware, adminCan('overview'), async (req, 
                 paid: num(one(funnelPayers).n)
             },
             plans: (planRows || []).map((x) => ({ name: x.name, count: num(x.n), revenue: Math.round(num(x.amt)) })),
-            paymentModes: (modeRows || []).map((x) => ({ name: x.name, count: num(x.n), amount: Math.round(num(x.amt)) })),
+            paymentModes: foldPaymentRows(modeRows).map((x) => ({ name: x.name, count: num(x.n), amount: Math.round(num(x.amt)) })),
             topShops: (topRows || []).map((x) => ({ id: x.user_id, name: x.name || 'Shop', bills: num(x.n), amount: Math.round(num(x.amt)) })),
             grants: { count: num(one(grantRow).n), prints: num(one(grantRow).prints) }
         });
