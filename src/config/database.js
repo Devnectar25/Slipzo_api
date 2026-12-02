@@ -293,6 +293,15 @@ export const ensureInventorySchema = async () => {
                     DROP INDEX IF EXISTS idx_menu_items_barcode;
                 `);
             }
+            await step('modern template footer cleanup', async () => {
+                await pgPool.query(`
+                    UPDATE templates
+                    SET footer = 'Thank you for your visit! Please come again.',
+                        description = 'Contemporary aesthetic for boutiques, cafes, and modern shops with clean typography and spacing.',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE footer ILIKE '%luminabeauty%' OR description ILIKE '%Instagram handle%'
+                `);
+            });
         } else {
             for (const sql of [
                 'ALTER TABLE user_menu_items ADD COLUMN stock_qty REAL',
@@ -333,6 +342,15 @@ export const ensureInventorySchema = async () => {
                 id TEXT PRIMARY KEY, user_id TEXT NOT NULL, user_menu_item_id TEXT NOT NULL, change REAL NOT NULL,
                 balance_after REAL, reason TEXT NOT NULL, bill_id TEXT, note TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )`);
+            try {
+                await sqliteRun(
+                    `UPDATE templates
+                     SET footer = 'Thank you for your visit! Please come again.',
+                         description = 'Contemporary aesthetic for boutiques, cafes, and modern shops with clean typography and spacing.',
+                         updated_at = CURRENT_TIMESTAMP
+                     WHERE footer LIKE '%luminabeauty%' OR description LIKE '%Instagram handle%'`
+                );
+            } catch (_) { }
         }
     } catch (err) {
         console.warn('⚠️ Inventory schema check:', err.message);
