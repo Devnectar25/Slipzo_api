@@ -1,6 +1,10 @@
+
 {
   "version": 2,
-  "regions": ["sin1"],
+  "regions": ["bom1"],
+  "git": {
+    "deploymentEnabled": false
+  },
   "builds": [
     {
       "src": "server.js",
