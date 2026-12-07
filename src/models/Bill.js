@@ -155,6 +155,9 @@ export default class Bill {
                     tax_amount: totals.tax_amount,
                     total: totals.total
                 };
+                // the app's reference (see findByClientRef) and, for a bill made offline, when it was made
+                if (billData.client_ref) bill.client_ref = billData.client_ref;
+                if (billData.created_at) bill.created_at = billData.created_at;
 
                 // Insert into target separated table ONLY (saved_bills OR print_bills)
                 const keys = Object.keys(bill);
@@ -244,6 +247,14 @@ export default class Bill {
 
         const items = await query(`SELECT * FROM ${itemsTable} WHERE bill_id = ?`, [id]);
         return new Bill({ ...billData, items });
+    }
+
+    /** The bill the app already sent with this reference (a bill made offline is sent until it is saved), or null */
+    static async findByClientRef(userId, clientRef) {
+        if (!userId || !clientRef) return null;
+        const row = await queryOne('SELECT id FROM saved_bills WHERE user_id = ? AND client_ref = ?', [userId, clientRef]).catch(() => null)
+            || await queryOne('SELECT id FROM print_bills WHERE user_id = ? AND client_ref = ?', [userId, clientRef]).catch(() => null);
+        return row ? this.findByIdAndUser(row.id, userId) : null;
     }
 
     static async findByIdAndUser(id, userId) {

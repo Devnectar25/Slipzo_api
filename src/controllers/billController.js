@@ -127,6 +127,27 @@ export const createBill = async (req, res, next) => {
             return { name, quantity: roundQty(quantity), rate, barcode, unit: normalizeUnit(item.unit), gst_rate: normalizeGstRate(item.gst_rate) };
         });
         
+        // The app sends its own reference with a bill. A bill made offline is sent again until it is saved, so a
+        // reference already saved gets that bill back instead of a second copy.
+        const clientRef = typeof req.body.client_ref === 'string' ? req.body.client_ref.trim().slice(0, 64) : '';
+        if (clientRef) {
+            const already = await Bill.findByClientRef(req.user.id, clientRef);
+            if (already) {
+                const again = typeof already.toJSON === 'function' ? already.toJSON() : { ...already };
+                return res.status(200).json({ ...again, already_saved: true });
+            }
+        }
+        // A bill made offline: when it was made (accepted for the last 30 days, never in the future)
+        const offline = req.body.offline === true;
+        let madeAt = null;
+        if (offline && req.body.created_at) {
+            const at = new Date(req.body.created_at);
+            const now = Date.now();
+            if (!Number.isNaN(at.getTime()) && at.getTime() <= now + 5 * 60 * 1000 && at.getTime() >= now - 30 * 24 * 60 * 60 * 1000) {
+                madeAt = new Date(Math.min(at.getTime(), now)).toISOString();
+            }
+        }
+
         // Get shop: auto-create default if not found
         let shop = await Shop.findByUserId(req.user.id);
         if (!shop) {
@@ -152,8 +173,9 @@ export const createBill = async (req, res, next) => {
             }
         }
         
-        // kirana / cloth shops: no bill for more than is in stock
-        if (isInventoryType(shop?.business_type)) {
+        // kirana / cloth shops: no bill for more than is in stock. A bill made offline was already given to the
+        // customer, so it is saved as it is (the stock can go below zero and shows as such).
+        if (isInventoryType(shop?.business_type) && !offline) {
             await Inventory.checkBill(req.user.id, normalizedItems, null, shop);
         }
 
@@ -176,7 +198,9 @@ export const createBill = async (req, res, next) => {
             template_name: template.name || template_name || '',
             template_width: template.width || template_width || '58mm',
             is_saved: is_saved,
-            shop
+            shop,
+            ...(clientRef ? { client_ref: clientRef } : {}),
+            ...(madeAt ? { created_at: madeAt } : {})
         };
         // The order on a restaurant table is one bill, whoever of the shop saves or prints it
         const orderTable = req.body.table_order === true && is_saved ? await RestaurantTable.find(req.user.id, newBill.table_number) : null;

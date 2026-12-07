@@ -38,7 +38,7 @@ export default class MenuItem {
     }
 
     /**
-     * Generate next safe, collision-free internal Slipzo barcode (e.g., 'SLP-000051')
+     * Generate next safe, collision-free internal Billqt barcode (e.g., 'SLP-000051')
      */
     static async generateNextBarcode() {
         const rows = await query(`

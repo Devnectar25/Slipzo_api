@@ -155,7 +155,7 @@ export const createSubscription = async (req, res, next) => {
     try {
       subscription = await Subscription.create({
         user_id: req.user.id,
-        user_name: req.user.name || 'Slipzen Member',
+        user_name: req.user.name || 'Billqt Member',
         user_email: req.user.email,
         plan_id: planId,
         plan_type: planType,
