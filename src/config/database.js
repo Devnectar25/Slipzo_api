@@ -302,6 +302,46 @@ export const ensureInventorySchema = async () => {
                     WHERE footer ILIKE '%luminabeauty%' OR description ILIKE '%Instagram handle%'
                 `);
             });
+            // khata book (cafe / tea shops): regular customers who pay at the end of the month, and what each took or paid
+            await step('khata book', async () => {
+                const t = await pgPool.query("SELECT to_regclass('public.khata_customers') AS a, to_regclass('public.khata_entries') AS b");
+                const r = t.rows[0] || {};
+                if (!r.a || !r.b) {
+                    await pgPool.query(`
+                        CREATE TABLE IF NOT EXISTS khata_customers (
+                            id TEXT PRIMARY KEY,
+                            user_id TEXT NOT NULL,
+                            name TEXT NOT NULL,
+                            phone TEXT DEFAULT '',
+                            note TEXT DEFAULT '',
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_khata_customers_user ON khata_customers(user_id);
+                        CREATE TABLE IF NOT EXISTS khata_entries (
+                            id TEXT PRIMARY KEY,
+                            user_id TEXT NOT NULL,
+                            customer_id TEXT NOT NULL,
+                            kind TEXT NOT NULL,
+                            amount NUMERIC(12,2) NOT NULL,
+                            note TEXT DEFAULT '',
+                            entry_date TEXT NOT NULL,
+                            created_by TEXT,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_khata_entries_customer ON khata_entries(user_id, customer_id, entry_date);
+                        CREATE INDEX IF NOT EXISTS idx_khata_entries_date ON khata_entries(user_id, entry_date);
+                    `);
+                }
+                // a bill put on the khata from the New Bill screen
+                const c = await pgPool.query("SELECT 1 FROM information_schema.columns WHERE table_name = 'khata_entries' AND column_name = 'bill_id'");
+                if (c.rows.length === 0) {
+                    await pgPool.query(`
+                        ALTER TABLE khata_entries ADD COLUMN IF NOT EXISTS bill_id TEXT;
+                        CREATE INDEX IF NOT EXISTS idx_khata_entries_bill ON khata_entries(user_id, bill_id);
+                    `);
+                }
+            });
             await step('offline bill client_ref', async () => {
                 const cols = await pgPool.query(
                     "SELECT 1 FROM information_schema.columns WHERE table_name IN ('saved_bills', 'print_bills') AND column_name = 'client_ref'"
@@ -350,6 +390,18 @@ export const ensureInventorySchema = async () => {
                 `CREATE UNIQUE INDEX IF NOT EXISTS idx_user_notifications_once ON user_notifications(user_id, dedupe_key)`,
                 `CREATE TABLE IF NOT EXISTS notification_state (user_id TEXT PRIMARY KEY, seen_at TEXT)`,
                 `CREATE TABLE IF NOT EXISTS push_messages (id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, code TEXT, target TEXT DEFAULT 'all', users INTEGER DEFAULT 0, sent_count INTEGER DEFAULT 0, failed_count INTEGER DEFAULT 0, sent_by TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)`
+            ]) {
+                try { await sqliteRun(sql); } catch (_) { /* already there */ }
+            }
+            // khata book
+            for (const sql of [
+                `CREATE TABLE IF NOT EXISTS khata_customers (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, phone TEXT DEFAULT '', note TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)`,
+                `CREATE INDEX IF NOT EXISTS idx_khata_customers_user ON khata_customers(user_id)`,
+                `CREATE TABLE IF NOT EXISTS khata_entries (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, customer_id TEXT NOT NULL, kind TEXT NOT NULL, amount REAL NOT NULL, note TEXT DEFAULT '', entry_date TEXT NOT NULL, created_by TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)`,
+                `CREATE INDEX IF NOT EXISTS idx_khata_entries_customer ON khata_entries(user_id, customer_id, entry_date)`,
+                `CREATE INDEX IF NOT EXISTS idx_khata_entries_date ON khata_entries(user_id, entry_date)`,
+                `ALTER TABLE khata_entries ADD COLUMN bill_id TEXT`,
+                `CREATE INDEX IF NOT EXISTS idx_khata_entries_bill ON khata_entries(user_id, bill_id)`
             ]) {
                 try { await sqliteRun(sql); } catch (_) { /* already there */ }
             }

@@ -3,11 +3,19 @@ import { query, queryOne, insert } from '../config/database.js';
 import Shop from './Shop.js';
 import UserMenuItem from './UserMenuItem.js';
 import { qtyText } from '../utils/units.js';
+import { cachedShopTypes, canonicalCode, loadShopTypes } from './CatalogV2.js';
 
 // Stock is kept for these shop types only (they sell counted goods; cafes and restaurants do not)
 const INVENTORY_TYPES = ['kirana_grocery', 'clothing_garments'];
 export const isInventoryType = (type) => {
     const t = String(type || '').toLowerCase();
+    // dynamic catalog: the shop type's own switch (shop types the admin adds have no fixed name to go by)
+    if (process.env.CATALOG_V2 === '1') {
+        const cached = cachedShopTypes();
+        if (!cached) loadShopTypes().catch(() => null); // warms up for the next call; the name check covers this one
+        const st = (cached || []).find((s) => s.code === canonicalCode(t));
+        if (st) return st.features.inventory;
+    }
     return INVENTORY_TYPES.includes(t) || t.includes('kirana') || t.includes('grocery') || t.includes('cloth') || t.includes('garment');
 };
 

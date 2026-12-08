@@ -1,4 +1,6 @@
 import { query, queryOne } from '../config/database.js';
+import { catalogV2Enabled } from '../config/catalogV2.js';
+import * as CatalogV2 from './CatalogV2.js';
 
 export default class Catalog {
     /**
@@ -50,6 +52,8 @@ export default class Catalog {
      * Fetch catalog for a specific business type and user
      */
     static async findCatalogForUser(userId, businessType = 'small_business', search = '', category = 'all') {
+        // dynamic catalog: dedicated products of the shop type first, then the category's common ones
+        if (await catalogV2Enabled()) return CatalogV2.catalogForShopType(userId, businessType, search, category);
         const canonicalType = this.getCanonicalBusinessType(businessType);
         const tableName = this.getTableName(canonicalType);
 
@@ -137,6 +141,7 @@ export default class Catalog {
     // userId: menu_items also holds shops' own custom items; only the asking shop's (or shared ones) are matched
     static async findByBarcode(barcode, userId = null) {
         if (!barcode || !String(barcode).trim()) return null;
+        if (await catalogV2Enabled()) return CatalogV2.findByBarcode(barcode, userId);
         const clean = String(barcode).trim();
 
         const tables = ['small_business', 'menu_items', 'clothing_garments', 'hotel_food', 'kirana_store'];

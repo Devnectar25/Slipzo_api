@@ -11,6 +11,7 @@ import Inventory, { isInventoryType } from '../models/Inventory.js';
 import Notification from '../models/Notification.js';
 import PrintLock, { billKey, tableKey, cleanHolder } from '../models/PrintLock.js';
 import { PRICING_ENABLED } from '../utils/features.js';
+import Khata from '../models/Khata.js';
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
 
@@ -44,6 +45,25 @@ const lockTable = async (tableId, work) => {
         tx.release();
     }
 };
+
+// ---------- Khata Book: a bill paid "on khata" goes on that regular customer's account ----------
+// The app sends khata_customer_id with the bill. On a new bill it adds a credit entry; on an edit it updates it (or
+// removes it when the bill is no longer on khata, khata_customer_id: null). Deleting the bill removes its entry.
+const shopDay = (at) => new Date((at ? new Date(at).getTime() : Date.now()) + 330 * 60 * 1000).toISOString().slice(0, 10); // India date
+const khataCustomerOf = async (req) => {
+    const id = typeof req.body?.khata_customer_id === 'string' ? req.body.khata_customer_id.trim() : '';
+    if (!id) return null;
+    const customer = await Khata.findCustomer(req.user.id, id);
+    if (!customer) throw Object.assign(new Error('That khata customer was not found. Please pick the customer again.'), { statusCode: 400 });
+    return customer;
+};
+const putBillOnKhata = (req, customer, bill) => Khata.linkBill(req.user.id, customer.id, {
+    billId: bill.id,
+    number: bill.number || '',
+    total: Number(bill.total) || 0,
+    date: shopDay(bill.created_at),
+    createdBy: req.authUser?.id || req.user.id
+});
 
 export const getBills = async (req, res, next) => {
     try {
@@ -148,6 +168,8 @@ export const createBill = async (req, res, next) => {
             }
         }
 
+        const khataCustomer = await khataCustomerOf(req);
+
         // Get shop: auto-create default if not found
         let shop = await Shop.findByUserId(req.user.id);
         if (!shop) {
@@ -241,6 +263,10 @@ export const createBill = async (req, res, next) => {
 
         // Return bill object augmented with quota if print bill
         const responseData = typeof bill.toJSON === 'function' ? bill.toJSON() : { ...bill };
+        if (khataCustomer && responseData.id) {
+            await putBillOnKhata(req, khataCustomer, responseData);
+            responseData.khata_customer = { id: khataCustomer.id, name: khataCustomer.name };
+        }
         if (orderTable) responseData.table_linked = true;
         if (!is_saved) {
             responseData.quota = await Subscription.getQuotaByUserId(req.user.id).catch(() => null);
@@ -314,6 +340,9 @@ export const updateBill = async (req, res, next) => {
             }
         }
         const shop = await Shop.findByUserId(req.user.id).catch(() => null);
+        // only the New Bill screen sends khata_customer_id; other edits leave the bill's khata entry as it is
+        const khataSent = Object.prototype.hasOwnProperty.call(req.body || {}, 'khata_customer_id');
+        const khataCustomer = khataSent ? await khataCustomerOf(req) : null;
 
         // what this bill already took out of stock counts as available again
         await Inventory.checkBill(req.user.id, normalizedItems, id, shop);
@@ -333,6 +362,16 @@ export const updateBill = async (req, res, next) => {
             payment_mode: payment_mode || 'Cash',
             items: normalizedItems
         });
+
+        if (khataSent && updated) {
+            const plain = typeof updated.toJSON === 'function' ? updated.toJSON() : updated;
+            if (khataCustomer) {
+                await putBillOnKhata(req, khataCustomer, { ...plain, id });
+                updated.khata_customer = { id: khataCustomer.id, name: khataCustomer.name };
+            } else {
+                await Khata.unlinkBill(req.user.id, id);
+            }
+        }
 
         // the bill of the order on a table: the shop's other devices save and print this same bill
         if (req.body.table_order === true && cleanTableNum && !printedBefore) {
@@ -520,6 +559,7 @@ export const deleteBill = async (req, res, next) => {
             return res.status(404).json({ detail: 'Bill not found or unauthorized' });
         }
         await Inventory.reverseBill(req.user.id, id).catch((e) => console.warn('⚠️ Stock restore for bill:', e.message));
+        await Khata.unlinkBill(req.user.id, id).catch((e) => console.warn('⚠️ Khata entry for bill:', e.message));
         
         res.json({ message: 'Bill deleted successfully', id });
     } catch (err) {

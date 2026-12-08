@@ -6,6 +6,7 @@ import { clearUserAuthCache } from '../middleware/auth.js';
 import { paymentFieldsFromBody } from '../utils/paymentModes.js';
 import { flag } from '../utils/gst.js';
 import { processUploadImage } from '../utils/imageUpload.js';
+import { shopTypeFields, shopTypeForShop } from '../models/CatalogV2.js';
 
 const BUCKET_NAME = 'Shop_Profile';
 
@@ -38,7 +39,9 @@ export const getShop = async (req, res, next) => {
       });
     }
 
-    res.json(shop);
+    // dynamic catalog: the shop type and its features (inventory, tables, khata, token); absent while it is off
+    const shopType = await shopTypeForShop(shop).catch(() => null);
+    res.json(shopType ? { ...shop, shop_type: shopType } : shop);
   } catch (err) {
     next(err);
   }
@@ -119,10 +122,8 @@ export const updateShop = async (req, res, next) => {
       const currentShop = await Shop.findByUserId(req.user.id);
       // Once a shop profile is created, the shop category cannot be changed
       if (!currentShop?.business_type) {
-        const allowed = ['small_business', 'kirana_grocery', 'clothing_garments', 'hotel_food'];
-        const rawType = String(req.body.business_type).trim().toLowerCase();
-        const newType = allowed.includes(rawType) ? rawType : 'small_business';
-        updates.business_type = newType;
+        // today's four types, or (dynamic catalog) any shop type the admin offers at sign-up
+        Object.assign(updates, await shopTypeFields(req.body.business_type));
       }
     }
 
@@ -161,7 +162,8 @@ export const updateShop = async (req, res, next) => {
       return res.status(404).json({ detail: 'Shop not found' });
     }
 
-    res.json(shop);
+    const shopType = await shopTypeForShop(shop).catch(() => null);
+    res.json(shopType ? { ...shop, shop_type: shopType } : shop);
   } catch (err) {
     next(err);
   }

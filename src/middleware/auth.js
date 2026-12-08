@@ -77,6 +77,11 @@ const STAFF_ALLOWED_WRITES = [
     /^POST \/api\/subscriptions\/consume-print$/,
     /^POST \/api\/customers$/,
     /^PUT \/api\/customers\/[^/]+$/,
+    // khata book: the counter records who took what on credit and who paid (deleting stays with the owner)
+    /^POST \/api\/khata\/customers$/,
+    /^PUT \/api\/khata\/customers\/[^/]+$/,
+    /^POST \/api\/khata\/customers\/[^/]+\/entries$/,
+    /^POST \/api\/khata\/statement$/,
     /^PUT \/api\/(restaurant|tables)(\/tables)?\/[^/]+$/,
     /^POST \/api\/(restaurant|tables)(\/tables)?\/reset\/[^/]+$/,
     /^POST \/api\/shop\/staff\/leave$/,
