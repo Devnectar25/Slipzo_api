@@ -302,6 +302,19 @@ export const ensureInventorySchema = async () => {
                     WHERE footer ILIKE '%luminabeauty%' OR description ILIKE '%Instagram handle%'
                 `);
             });
+            await step('offline bill client_ref', async () => {
+                const cols = await pgPool.query(
+                    "SELECT 1 FROM information_schema.columns WHERE table_name IN ('saved_bills', 'print_bills') AND column_name = 'client_ref'"
+                );
+                if ((cols.rowCount || 0) < 2) {
+                    await pgPool.query(`
+                        ALTER TABLE saved_bills ADD COLUMN IF NOT EXISTS client_ref TEXT;
+                        ALTER TABLE print_bills ADD COLUMN IF NOT EXISTS client_ref TEXT;
+                        CREATE INDEX IF NOT EXISTS idx_saved_bills_user_client_ref ON saved_bills(user_id, client_ref) WHERE client_ref IS NOT NULL;
+                        CREATE INDEX IF NOT EXISTS idx_print_bills_user_client_ref ON print_bills(user_id, client_ref) WHERE client_ref IS NOT NULL;
+                    `);
+                }
+            });
         } else {
             for (const sql of [
                 'ALTER TABLE user_menu_items ADD COLUMN stock_qty REAL',
@@ -322,7 +335,9 @@ export const ensureInventorySchema = async () => {
                 'ALTER TABLE shops ADD COLUMN gst_on_bill INTEGER DEFAULT 0',
                 'ALTER TABLE bill_items ADD COLUMN gst_rate REAL DEFAULT 0',
                 'ALTER TABLE saved_bill_items ADD COLUMN gst_rate REAL DEFAULT 0',
-                'ALTER TABLE print_bill_items ADD COLUMN gst_rate REAL DEFAULT 0'
+                'ALTER TABLE print_bill_items ADD COLUMN gst_rate REAL DEFAULT 0',
+                'ALTER TABLE saved_bills ADD COLUMN client_ref TEXT',
+                'ALTER TABLE print_bills ADD COLUMN client_ref TEXT'
             ]) {
                 try { await sqliteRun(sql); } catch (_) { /* already there */ }
             }
@@ -1083,6 +1098,11 @@ export const initDatabase = async () => {
                 CREATE INDEX IF NOT EXISTS idx_print_bills_user_created ON print_bills(user_id, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_saved_bills_user_payment ON saved_bills(user_id, payment_mode);
                 CREATE INDEX IF NOT EXISTS idx_print_bills_user_payment ON print_bills(user_id, payment_mode);
+                -- the app's own reference for a bill (offline bills are sent again until saved): one bill per reference
+                ALTER TABLE saved_bills ADD COLUMN IF NOT EXISTS client_ref TEXT;
+                ALTER TABLE print_bills ADD COLUMN IF NOT EXISTS client_ref TEXT;
+                CREATE INDEX IF NOT EXISTS idx_saved_bills_user_client_ref ON saved_bills(user_id, client_ref) WHERE client_ref IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_print_bills_user_client_ref ON print_bills(user_id, client_ref) WHERE client_ref IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS idx_saved_bill_items_bill_id ON saved_bill_items(bill_id);
                 CREATE INDEX IF NOT EXISTS idx_print_bill_items_bill_id ON print_bill_items(bill_id);
                 CREATE INDEX IF NOT EXISTS idx_products_user_id ON products(user_id);
@@ -1562,6 +1582,10 @@ export const initDatabase = async () => {
             await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_print_bills_user_created ON print_bills(user_id, created_at DESC)`);
             await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_saved_bills_user_payment ON saved_bills(user_id, payment_mode)`);
             await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_print_bills_user_payment ON print_bills(user_id, payment_mode)`);
+            try { await sqliteRun('ALTER TABLE saved_bills ADD COLUMN client_ref TEXT'); } catch (_) { }
+            try { await sqliteRun('ALTER TABLE print_bills ADD COLUMN client_ref TEXT'); } catch (_) { }
+            await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_saved_bills_user_client_ref ON saved_bills(user_id, client_ref)`);
+            await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_print_bills_user_client_ref ON print_bills(user_id, client_ref)`);
             await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_saved_bill_items_bill_id ON saved_bill_items(bill_id)`);
             await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_print_bill_items_bill_id ON print_bill_items(bill_id)`);
             await sqliteRun(`CREATE INDEX IF NOT EXISTS idx_products_user_id ON products(user_id)`);

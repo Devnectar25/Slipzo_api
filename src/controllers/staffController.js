@@ -54,7 +54,7 @@ export const inviteStaff = async (req, res, next) => {
             account = await User.findByEmail(email);
             if (!account) {
                 return res.status(404).json({
-                    detail: 'No Slipzo account found with this email. Ask your worker to sign up first, then add them again.',
+                    detail: 'No Billqt account found with this email. Ask your worker to sign up first, then add them again.',
                     not_registered: true,
                     email
                 });
@@ -84,7 +84,7 @@ export const inviteStaff = async (req, res, next) => {
                 } else {
                     // an error status: apps that do not know these fields took a 200 for "worker added"
                     return res.status(404).json({
-                        detail: `No Slipzo account found with this mobile number. You can register them as a new staff member now.`,
+                        detail: `No Billqt account found with this mobile number. You can register them as a new staff member now.`,
                         not_registered: true,
                         requires_registration: true,
                         phone
@@ -275,9 +275,9 @@ export const getMyInvitations = async (req, res, next) => {
             WHERE LOWER(s.email) = ? 
               AND s.status = 'pending'
               AND s.invite_code_hash IS NOT NULL
-              AND (s.invite_expires_at IS NULL OR s.invite_expires_at > CURRENT_TIMESTAMP)
+              AND (s.invite_expires_at IS NULL OR s.invite_expires_at > ?)
             ORDER BY s.created_at DESC
-        `, [email]);
+        `, [email, new Date().toISOString()]);
         res.json(rows || []);
     } catch (err) {
         next(err);
