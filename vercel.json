@@ -1,9 +1,10 @@
-
 {
   "version": 2,
-  "regions": ["bom1"],
+  "regions": [
+    "bom1"
+  ],
   "git": {
-    "deploymentEnabled": false
+    "deploymentEnabled": true
   },
   "builds": [
     {
