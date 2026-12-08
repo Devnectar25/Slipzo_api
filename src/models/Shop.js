@@ -20,6 +20,8 @@ export default class Shop {
         this.default_template_id = data.default_template_id || '';
         this.default_discount = Number(data.default_discount !== undefined ? data.default_discount : 0);
         this.business_type = data.business_type || 'small_business';
+        // dynamic catalog: the shop's row in shop_types (null until `npm run catalog:migrate` links it)
+        this.shop_type_id = data.shop_type_id || null;
         this.table_count = Number(data.table_count || 10);
         // payment modes shown on this shop's bills (all of them until the owner chooses) and the one picked first
         this.payment_modes = parsePaymentModes(data.payment_modes);

@@ -7,6 +7,7 @@ import AdminProfile from '../models/AdminProfile.js';
 import { query, queryOne, supabase, isPostgres, beginTransaction } from '../config/database.js';
 import ContactSubmission from '../models/ContactSubmission.js';
 import MenuItem from '../models/MenuItem.js';
+import AdminCatalog from '../models/AdminCatalog.js';
 import { getAdminPlans, createPlan, updatePlan, deletePlan } from '../controllers/planController.js';
 import Push from '../models/Push.js';
 import ErrorLog from '../models/ErrorLog.js';
@@ -17,6 +18,7 @@ import { isPushConfigured } from '../utils/push.js';
 import { foldPaymentRows } from '../utils/paymentModes.js';
 import { getJwtSecret, getAdminCookieOptions, adminLoginLimiter } from '../config/security.js';
 import { processUploadImage, sanitizeAssetUrl } from '../utils/imageUpload.js';
+import { mirrorLegacyProduct } from '../models/CatalogV2.js';
 
 const router = express.Router();
 
@@ -889,6 +891,10 @@ router.post('/products', adminAuthMiddleware, adminCan('products'), async (req, 
         } catch (catErr) {
             console.warn('⚠️ Category table insert notice:', catErr.message);
         }
+        // keeps the dynamic catalog's copy in step (only does something once its tables exist)
+        for (const t of ['kirana_store', 'hotel_food', 'clothing_garments', 'small_business']) {
+            if (await queryOne(`SELECT id FROM ${t} WHERE id = ?`, [id]).catch(() => null)) await mirrorLegacyProduct(t, id);
+        }
 
         // Master products database table insert
         await query(
@@ -1362,5 +1368,106 @@ router.delete('/menu/:id', adminAuthMiddleware, adminCan('menu'), async (req, re
     }
 });
 
-export default router;
+// ============ PRODUCT CATALOG BY SHOP CATEGORY ============
+// The four catalogs shops add products from (Cafe / Tea, Kirana, Clothing, Hotel): models/AdminCatalog.js
+const catalogError = (res, err, fallback) => {
+    if (!err.statusCode) console.error(`❌ ${fallback}:`, err);
+    return res.status(err.statusCode || 500).json({ detail: err.statusCode ? err.message : fallback });
+};
 
+const catalogInput = (body, { partial = false } = {}) => {
+    const out = {};
+    if (!partial || body.name !== undefined) {
+        const name = String(body.name || '').trim();
+        if (!name) return { error: 'Item name is required' };
+        out.name = name.slice(0, 150);
+    }
+    if (!partial || body.price !== undefined) {
+        const price = parseFloat(body.price);
+        if (!Number.isFinite(price) || price < 0) return { error: 'Base price must be a non-negative number' };
+        out.price = Math.round(price * 100) / 100;
+    }
+    if (body.category !== undefined) out.category = String(body.category || '').trim().slice(0, 80) || 'General';
+    if (body.description !== undefined) out.description = String(body.description || '').trim().slice(0, 500);
+    if (body.is_available !== undefined) out.is_available = Boolean(body.is_available);
+    if (body.barcode !== undefined) out.barcode = String(body.barcode || '').trim().slice(0, 64);
+    if (body.barcode_type !== undefined) out.barcode_type = String(body.barcode_type || '').trim().toUpperCase().slice(0, 20);
+    return out;
+};
+
+router.get('/catalog/counts', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        return res.json(await AdminCatalog.counts());
+    } catch (err) { return catalogError(res, err, 'Failed to count catalog items'); }
+});
+
+router.get('/catalog/:type', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        const { search = '', category = 'all', status = 'all', page = 1, limit = 50 } = req.query;
+        return res.json(await AdminCatalog.list(req.params.type, { search: String(search), category: String(category), status: String(status), page, limit }));
+    } catch (err) { return catalogError(res, err, 'Failed to fetch catalog items'); }
+});
+
+router.post('/catalog/:type', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        const cfg = AdminCatalog.config(req.params.type);
+        const input = catalogInput(req.body || {});
+        if (input.error) return res.status(400).json({ detail: input.error });
+        if (req.body?.image_url) {
+            input.image_url = await processUploadImage(req.body.image_url, {
+                bucket: cfg.bucket,
+                fallbackBucket: 'menu-item-images',
+                allowRelative: false,
+                objectPathBuilder: (ext) => `admin/${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'item'}-${Date.now()}.${ext}`
+            });
+        }
+        const item = await AdminCatalog.create(req.params.type, input);
+        return res.status(201).json({ detail: 'Catalog item created successfully', item });
+    } catch (err) { return catalogError(res, err, 'Failed to create catalog item'); }
+});
+
+router.put('/catalog/:type/:id', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        const cfg = AdminCatalog.config(req.params.type);
+        const input = catalogInput(req.body || {}, { partial: true });
+        if (input.error) return res.status(400).json({ detail: input.error });
+        if (req.body?.image_url !== undefined) {
+            input.image_url = req.body.image_url
+                ? await processUploadImage(req.body.image_url, {
+                    bucket: cfg.bucket,
+                fallbackBucket: 'menu-item-images',
+                    allowRelative: false,
+                    objectPathBuilder: (ext) => `admin/${String(input.name || 'item').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'item'}-${Date.now()}.${ext}`
+                })
+                : '';
+        }
+        const item = await AdminCatalog.update(req.params.type, req.params.id, input);
+        if (!item) return res.status(404).json({ detail: 'Catalog item not found' });
+        return res.json({ detail: 'Catalog item updated successfully', item });
+    } catch (err) { return catalogError(res, err, 'Failed to update catalog item'); }
+});
+
+router.put('/catalog/:type/:id/status', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        if (req.body?.is_available === undefined) return res.status(400).json({ detail: 'is_available status is required' });
+        const item = await AdminCatalog.update(req.params.type, req.params.id, { is_available: Boolean(req.body.is_available) });
+        if (!item) return res.status(404).json({ detail: 'Catalog item not found' });
+        return res.json({ detail: 'Catalog item status updated', item });
+    } catch (err) { return catalogError(res, err, 'Failed to update catalog item status'); }
+});
+
+router.delete('/catalog/:type/:id', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        const result = await AdminCatalog.remove(req.params.type, req.params.id);
+        if (!result.deleted) return res.status(404).json({ detail: 'Catalog item not found' });
+        return res.json({
+            detail: result.softDeleted
+                ? `Hidden from the catalog. ${result.shopsUsing} shop${result.shopsUsing === 1 ? '' : 's'} had already added it; they keep it.`
+                : 'Catalog item deleted successfully.',
+            softDeleted: result.softDeleted,
+            shopsUsing: result.shopsUsing
+        });
+    } catch (err) { return catalogError(res, err, 'Failed to delete catalog item'); }
+});
+
+export default router;

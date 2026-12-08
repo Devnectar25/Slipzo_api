@@ -3,6 +3,8 @@ import SmallBusiness from '../models/SmallBusiness.js';
 import MenuItem from '../models/MenuItem.js';
 import Shop from '../models/Shop.js';
 import Catalog from '../models/Catalog.js';
+import { catalogV2Enabled } from '../config/catalogV2.js';
+import { resolveShopType } from '../models/CatalogV2.js';
 import { insert, queryOne } from '../config/database.js';
 import { v4 as uuidv4 } from 'uuid';
 import Inventory from '../models/Inventory.js';
@@ -173,7 +175,10 @@ export const createMenuItem = async (req, res, next) => {
         // Determine item name to check for duplicate product names
         let checkName = (name && String(name).trim()) ? String(name).trim() : '';
         if (!checkName && targetMenuItemId) {
-            const catItem = await Catalog.findByBarcode(targetMenuItemId, req.user.id) || 
+            const catItem = await Catalog.findByBarcode(targetMenuItemId, req.user.id) ||
+                            (await catalogV2Enabled()
+                                ? await queryOne('SELECT name FROM catalog_products WHERE id = ?', [targetMenuItemId])
+                                : null) ||
                             await queryOne(
                                 `SELECT name FROM small_business WHERE id = ? 
                                  UNION SELECT name FROM kirana_store WHERE id = ? 
@@ -217,15 +222,27 @@ export const createMenuItem = async (req, res, next) => {
             // wrong shop type, so the menu (filtered by shop type) never showed it.
             const ownShop = await Shop.findByUserId(req.user.id);
             const rawShopType = String(ownShop?.business_type || '').trim().toLowerCase();
-            const shopType = SHOP_TYPES.includes(rawShopType) ? rawShopType : 'small_business';
-            const tableName = CATALOG_TABLE_FOR_SHOP[shopType];
-            const { bucketName } = getCategoryTableAndBucket(shopType);
+            const v2 = await catalogV2Enabled();
+            const v2Type = v2 ? await resolveShopType(rawShopType, { fallback: false }) : null;
+            let shopType = SHOP_TYPES.includes(rawShopType) ? rawShopType : 'small_business';
+            if (v2Type) shopType = v2Type.code; // a shop type the admin added
+            const tableName = CATALOG_TABLE_FOR_SHOP[shopType] || 'small_business';
+            const { bucketName } = getCategoryTableAndBucket(SHOP_TYPES.includes(shopType) ? shopType : 'small_business');
 
             // Prevent adding custom item with duplicate name in the shop's catalog
-            const catalogNameCheck = await queryOne(
-                `SELECT id, name FROM ${tableName} WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1`,
-                [name.trim()]
-            ).catch(() => null);
+            const catalogNameCheck = v2Type
+                ? await queryOne(
+                    `SELECT p.id, p.name FROM catalog_products p
+                     WHERE LOWER(TRIM(p.name)) = LOWER(TRIM(?)) AND p.deleted_at IS NULL AND p.is_active
+                       AND (EXISTS (SELECT 1 FROM product_shop_type_assignments a WHERE a.product_id = p.id AND a.shop_type_id = ?)
+                            OR (p.scope = 'common' AND p.business_category_id = ?))
+                     LIMIT 1`,
+                    [name.trim(), v2Type.id, v2Type.business_category_id]
+                ).catch(() => null)
+                : await queryOne(
+                    `SELECT id, name FROM ${tableName} WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1`,
+                    [name.trim()]
+                ).catch(() => null);
             if (catalogNameCheck) {
                 return res.status(400).json({ detail: `Product "${name.trim()}" already exists in the catalog. You can add it directly.` });
             }

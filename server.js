@@ -11,12 +11,14 @@ import shopRoutes from './src/routes/shopRoutes.js';
 import templateRoutes from './src/routes/templateRoutes.js';
 import billRoutes from './src/routes/billRoutes.js';
 import customerRoutes from './src/routes/customerRoutes.js';
+import khataRoutes from './src/routes/khataRoutes.js';
 import productRoutes from './src/routes/productRoutes.js';
 import menuRoutes from './src/routes/menuRoutes.js';
 import smallBusinessRoutes from './src/routes/smallBusinessRoutes.js';
 import contactRoutes from './src/routes/contactRoutes.js';
 import subscriptionRoutes from './src/routes/subscriptionRoutes.js';
 import adminRoutes from './src/routes/adminRoutes.js';
+import { shopTypesRouter, adminCatalogV2Router } from './src/routes/catalogV2Routes.js';
 import restaurantRoutes from './src/routes/restaurantRoutes.js';
 import pushRoutes from './src/routes/pushRoutes.js';
 import notificationRoutes from './src/routes/notificationRoutes.js';
@@ -109,7 +111,10 @@ app.use('/api', createCsrfOriginMiddleware(allowedOrigins, isLocalOrigin));
 const BIG_BODY_PREFIXES = ['/api/shop', '/api/menu', '/api/admin', '/api/small-business', '/api/products'];
 const bigJson = express.json({ limit: '50mb' });
 const smallJson = express.json({ limit: '1mb' });
-app.use((req, res, next) => (BIG_BODY_PREFIXES.some((p) => req.path.startsWith(p)) ? bigJson : smallJson)(req, res, next));
+// the khata month statement PDF (shared on WhatsApp as a link): up to 4 MB, so about 5.5 MB as base64
+const statementJson = express.json({ limit: '6mb' });
+app.use((req, res, next) => (req.path === '/api/khata/statement' ? statementJson
+    : BIG_BODY_PREFIXES.some((p) => req.path.startsWith(p)) ? bigJson : smallJson)(req, res, next));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // Initialize database
@@ -128,11 +133,14 @@ app.use('/api/shop', shopRoutes);
 app.use('/api/templates', templateRoutes);
 app.use('/api/bills', billRoutes);
 app.use('/api/customers', customerRoutes);
+app.use('/api/khata', khataRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/menu', menuRoutes);
 app.use('/api/small-business', smallBusinessRoutes);
 app.use('/api/contact', contactRoutes);
 app.use('/api/subscriptions', subscriptionRoutes);
+app.use('/api/shop-types', shopTypesRouter);
+app.use('/api/admin', adminCatalogV2Router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/restaurant', restaurantRoutes);
 app.use('/api/tables', restaurantRoutes);

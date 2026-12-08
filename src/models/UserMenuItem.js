@@ -2,15 +2,65 @@ import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne, insert, update } from '../config/database.js';
 import { normalizeUnit } from '../utils/units.js';
 import { normalizeGstRate } from '../utils/gst.js';
+import { catalogV2Enabled } from '../config/catalogV2.js';
+import { resolveShopType } from './CatalogV2.js';
 
-// 1 when a shop owner's own item has a category the catalog does not have (typed by the owner): the app gives
-// such a category its own filter button
-const OWN_CATEGORY_SQL = `CASE WHEN mi.user_id IS NOT NULL AND LOWER(TRIM(mi.category)) NOT IN (
+// Where a menu row's product comes from. Old catalog: one of five tables (the id says which). Dynamic catalog
+// (CATALOG_V2): catalog_products first; the old tables stay joined as a fallback until they are retired.
+const LEGACY = ['sb', 'mi', 'cg', 'hf', 'ks'];
+const JOINS = `
+            LEFT JOIN small_business sb ON umi.menu_item_id = sb.id
+            LEFT JOIN menu_items mi ON umi.menu_item_id = mi.id
+            LEFT JOIN clothing_garments cg ON umi.menu_item_id = cg.id
+            LEFT JOIN hotel_food hf ON umi.menu_item_id = hf.id
+            LEFT JOIN kirana_store ks ON umi.menu_item_id = ks.id`;
+
+function source(v2) {
+    const col = (field, fallback, cpField = field) =>
+        `COALESCE(${[...(v2 ? [`cp.${cpField}`] : []), ...LEGACY.map((a) => `${a}.${field}`), fallback].join(', ')})`;
+    const ownCategory = `CASE WHEN mi.user_id IS NOT NULL AND LOWER(TRIM(mi.category)) NOT IN (
                     SELECT LOWER(TRIM(category)) FROM small_business WHERE category IS NOT NULL
                     UNION SELECT LOWER(TRIM(category)) FROM kirana_store WHERE category IS NOT NULL
                     UNION SELECT LOWER(TRIM(category)) FROM clothing_garments WHERE category IS NOT NULL
-                    UNION SELECT LOWER(TRIM(category)) FROM hotel_food WHERE category IS NOT NULL
+                    UNION SELECT LOWER(TRIM(category)) FROM hotel_food WHERE category IS NOT NULL${v2 ? `
+                    UNION SELECT LOWER(TRIM(category)) FROM catalog_products WHERE category IS NOT NULL` : ''}
                 ) THEN 1 ELSE 0 END as own_category`;
+    return {
+        v2,
+        col,
+        // a menu_items row wins, as before: the shop's own items, and the 42 old admin-list rows that share their id
+        // with a kirana product (their availability was read from menu_items)
+        joins: v2 ? `${JOINS}
+            LEFT JOIN catalog_products cp ON umi.menu_item_id = cp.id AND mi.id IS NULL` : JOINS,
+        fields: `
+                ${col('name', "''")} as name,
+                ${col('category', "'General'")} as category,
+                ${ownCategory},
+                ${col('image_url', "''")} as image_url,
+                ${col('description', "''")} as description,
+                ${col('barcode', "''")} as barcode,
+                ${col('barcode_type', "'INTERNAL'")} as barcode_type,
+                ${col('is_available', 'true', 'is_active')} as is_available,
+                ${col('price', '0')} as catalog_price`
+    };
+}
+const sourceNow = async () => source(await catalogV2Enabled());
+
+const UMI_FIELDS = `
+                umi.id,
+                umi.user_id,
+                umi.menu_item_id,
+                umi.custom_price,
+                umi.custom_price as price,
+                umi.is_active,
+                COALESCE(umi.barcode_active, true) as barcode_active,
+                umi.stock_qty,
+                umi.low_stock_alert,
+                umi.track_stock,
+                umi.unit,
+                umi.gst_rate,
+                umi.created_at,
+                umi.updated_at,`;
 
 export default class UserMenuItem {
     constructor(data) {
@@ -45,38 +95,12 @@ export default class UserMenuItem {
     }
 
     static async findByUserId(userId, search = '', category = 'all', businessType = '') {
+        const src = await sourceNow();
+        const legacyType = `COALESCE(${LEGACY.map((x) => `${x}.business_type`).join(', ')}, 'small_business')`;
         let sql = `
-            SELECT 
-                umi.id,
-                umi.user_id,
-                umi.menu_item_id,
-                umi.custom_price,
-                umi.custom_price as price,
-                umi.is_active,
-                COALESCE(umi.barcode_active, true) as barcode_active,
-                umi.stock_qty,
-                umi.low_stock_alert,
-                umi.track_stock,
-                umi.unit,
-                umi.gst_rate,
-                umi.created_at,
-                umi.updated_at,
-                COALESCE(sb.name, mi.name, cg.name, hf.name, ks.name, '') as name,
-                COALESCE(sb.category, mi.category, cg.category, hf.category, ks.category, 'General') as category,
-                ${OWN_CATEGORY_SQL},
-                COALESCE(sb.image_url, mi.image_url, cg.image_url, hf.image_url, ks.image_url, '') as image_url,
-                COALESCE(sb.description, mi.description, cg.description, hf.description, ks.description, '') as description,
-                COALESCE(sb.barcode, mi.barcode, cg.barcode, hf.barcode, ks.barcode, '') as barcode,
-                COALESCE(sb.barcode_type, mi.barcode_type, cg.barcode_type, hf.barcode_type, ks.barcode_type, 'INTERNAL') as barcode_type,
-                COALESCE(sb.is_available, mi.is_available, cg.is_available, hf.is_available, ks.is_available, true) as is_available,
-                COALESCE(sb.business_type, mi.business_type, cg.business_type, hf.business_type, ks.business_type, 'small_business') as business_type,
-                COALESCE(sb.price, mi.price, cg.price, hf.price, ks.price, 0) as catalog_price
-            FROM user_menu_items umi
-            LEFT JOIN small_business sb ON umi.menu_item_id = sb.id
-            LEFT JOIN menu_items mi ON umi.menu_item_id = mi.id
-            LEFT JOIN clothing_garments cg ON umi.menu_item_id = cg.id
-            LEFT JOIN hotel_food hf ON umi.menu_item_id = hf.id
-            LEFT JOIN kirana_store ks ON umi.menu_item_id = ks.id
+            SELECT ${UMI_FIELDS}${src.fields},
+                ${legacyType} as business_type
+            FROM user_menu_items umi${src.joins}
             WHERE umi.user_id = ?
         `;
         const params = [userId];
@@ -84,25 +108,40 @@ export default class UserMenuItem {
         if (businessType && businessType !== 'all' && businessType !== 'All') {
             // Items the shop owner created themselves always show, whichever type they were tagged with
             // (older custom items were often saved under the wrong type and would otherwise stay hidden)
-            sql += ` AND (
-                LOWER(COALESCE(sb.business_type, mi.business_type, cg.business_type, hf.business_type, ks.business_type, 'small_business')) = LOWER(?)
-                OR sb.user_id = umi.user_id
-                OR mi.user_id = umi.user_id
-            )`;
-            params.push(businessType.trim());
+            const st = src.v2 ? await resolveShopType(businessType, { fallback: false }) : null;
+            if (st) {
+                // dynamic catalog: the products this shop type sees (dedicated to it, or common in its category)
+                sql += ` AND (
+                    (cp.id IS NOT NULL AND (
+                        EXISTS (SELECT 1 FROM product_shop_type_assignments a WHERE a.product_id = cp.id AND a.shop_type_id = ?)
+                        OR (cp.scope = 'common' AND cp.business_category_id = ?)
+                    ))
+                    OR (cp.id IS NULL AND LOWER(${legacyType}) = LOWER(?))
+                    OR sb.user_id = umi.user_id
+                    OR mi.user_id = umi.user_id
+                )`;
+                params.push(st.id, st.business_category_id, businessType.trim());
+            } else {
+                sql += ` AND (
+                    LOWER(${legacyType}) = LOWER(?)
+                    OR sb.user_id = umi.user_id
+                    OR mi.user_id = umi.user_id
+                )`;
+                params.push(businessType.trim());
+            }
         }
 
         if (search && search.trim()) {
             sql += ` AND (
-                LOWER(COALESCE(sb.name, mi.name, cg.name, hf.name, ks.name, '')) LIKE LOWER(?) OR 
-                LOWER(COALESCE(sb.barcode, mi.barcode, cg.barcode, hf.barcode, ks.barcode, '')) LIKE LOWER(?) OR 
-                LOWER(COALESCE(sb.category, mi.category, cg.category, hf.category, ks.category, '')) LIKE LOWER(?)
+                LOWER(${src.col('name', "''")}) LIKE LOWER(?) OR 
+                LOWER(${src.col('barcode', "''")}) LIKE LOWER(?) OR 
+                LOWER(${src.col('category', "''")}) LIKE LOWER(?)
             )`;
             params.push(`%${search.trim()}%`, `%${search.trim()}%`, `%${search.trim()}%`);
         }
 
         if (category && category !== 'all' && category !== 'All') {
-            sql += ` AND LOWER(COALESCE(sb.category, mi.category, cg.category, hf.category, ks.category, 'General')) = LOWER(?)`;
+            sql += ` AND LOWER(${src.col('category', "'General'")}) = LOWER(?)`;
             params.push(category.trim());
         }
 
@@ -113,37 +152,10 @@ export default class UserMenuItem {
     }
 
     static async findByIdAndUser(id, userId) {
+        const src = await sourceNow();
         const sql = `
-            SELECT 
-                umi.id,
-                umi.user_id,
-                umi.menu_item_id,
-                umi.custom_price,
-                umi.custom_price as price,
-                umi.is_active,
-                COALESCE(umi.barcode_active, true) as barcode_active,
-                umi.stock_qty,
-                umi.low_stock_alert,
-                umi.track_stock,
-                umi.unit,
-                umi.gst_rate,
-                umi.created_at,
-                umi.updated_at,
-                COALESCE(sb.name, mi.name, cg.name, hf.name, ks.name, '') as name,
-                COALESCE(sb.category, mi.category, cg.category, hf.category, ks.category, 'General') as category,
-                ${OWN_CATEGORY_SQL},
-                COALESCE(sb.image_url, mi.image_url, cg.image_url, hf.image_url, ks.image_url, '') as image_url,
-                COALESCE(sb.description, mi.description, cg.description, hf.description, ks.description, '') as description,
-                COALESCE(sb.barcode, mi.barcode, cg.barcode, hf.barcode, ks.barcode, '') as barcode,
-                COALESCE(sb.barcode_type, mi.barcode_type, cg.barcode_type, hf.barcode_type, ks.barcode_type, 'INTERNAL') as barcode_type,
-                COALESCE(sb.is_available, mi.is_available, cg.is_available, hf.is_available, ks.is_available, true) as is_available,
-                COALESCE(sb.price, mi.price, cg.price, hf.price, ks.price, 0) as catalog_price
-            FROM user_menu_items umi
-            LEFT JOIN small_business sb ON umi.menu_item_id = sb.id
-            LEFT JOIN menu_items mi ON umi.menu_item_id = mi.id
-            LEFT JOIN clothing_garments cg ON umi.menu_item_id = cg.id
-            LEFT JOIN hotel_food hf ON umi.menu_item_id = hf.id
-            LEFT JOIN kirana_store ks ON umi.menu_item_id = ks.id
+            SELECT ${UMI_FIELDS}${src.fields}
+            FROM user_menu_items umi${src.joins}
             WHERE umi.id = ? AND umi.user_id = ?
         `;
         const data = await queryOne(sql, [id, userId]);
@@ -153,39 +165,12 @@ export default class UserMenuItem {
     static async findByBarcodeAndUser(userId, barcode) {
         if (!barcode || !String(barcode).trim()) return null;
         const clean = String(barcode).trim();
+        const src = await sourceNow();
         const sql = `
-            SELECT 
-                umi.id,
-                umi.user_id,
-                umi.menu_item_id,
-                umi.custom_price,
-                umi.custom_price as price,
-                umi.is_active,
-                COALESCE(umi.barcode_active, true) as barcode_active,
-                umi.stock_qty,
-                umi.low_stock_alert,
-                umi.track_stock,
-                umi.unit,
-                umi.gst_rate,
-                umi.created_at,
-                umi.updated_at,
-                COALESCE(sb.name, mi.name, cg.name, hf.name, ks.name, '') as name,
-                COALESCE(sb.category, mi.category, cg.category, hf.category, ks.category, 'General') as category,
-                ${OWN_CATEGORY_SQL},
-                COALESCE(sb.image_url, mi.image_url, cg.image_url, hf.image_url, ks.image_url, '') as image_url,
-                COALESCE(sb.description, mi.description, cg.description, hf.description, ks.description, '') as description,
-                COALESCE(sb.barcode, mi.barcode, cg.barcode, hf.barcode, ks.barcode, '') as barcode,
-                COALESCE(sb.barcode_type, mi.barcode_type, cg.barcode_type, hf.barcode_type, ks.barcode_type, 'INTERNAL') as barcode_type,
-                COALESCE(sb.is_available, mi.is_available, cg.is_available, hf.is_available, ks.is_available, true) as is_available,
-                COALESCE(sb.price, mi.price, cg.price, hf.price, ks.price, 0) as catalog_price
-            FROM user_menu_items umi
-            LEFT JOIN small_business sb ON umi.menu_item_id = sb.id
-            LEFT JOIN menu_items mi ON umi.menu_item_id = mi.id
-            LEFT JOIN clothing_garments cg ON umi.menu_item_id = cg.id
-            LEFT JOIN hotel_food hf ON umi.menu_item_id = hf.id
-            LEFT JOIN kirana_store ks ON umi.menu_item_id = ks.id
+            SELECT ${UMI_FIELDS}${src.fields}
+            FROM user_menu_items umi${src.joins}
             WHERE umi.user_id = ? 
-              AND (LOWER(COALESCE(sb.barcode, mi.barcode, cg.barcode, hf.barcode, ks.barcode, '')) = LOWER(?))
+              AND (LOWER(${src.col('barcode', "''")}) = LOWER(?))
               AND (umi.barcode_active IS NOT FALSE)
         `;
         const data = await queryOne(sql, [userId, clean]);
@@ -215,26 +200,17 @@ export default class UserMenuItem {
         }
 
         // Prevent adding an item that has the same name as another item in user's menu
+        const src = await sourceNow();
         const targetItem = await queryOne(`
-            SELECT COALESCE(sb.name, ks.name, cg.name, hf.name, mi.name, '') as name
-            FROM (SELECT ? as id) t
-            LEFT JOIN small_business sb ON t.id = sb.id
-            LEFT JOIN kirana_store ks ON t.id = ks.id
-            LEFT JOIN clothing_garments cg ON t.id = cg.id
-            LEFT JOIN hotel_food hf ON t.id = hf.id
-            LEFT JOIN menu_items mi ON t.id = mi.id
+            SELECT ${src.col('name', "''")} as name
+            FROM (SELECT ? as menu_item_id) umi${src.joins}
         `, [menuItemId]);
 
         if (targetItem && targetItem.name) {
             const sameNameItem = await queryOne(`
                 SELECT umi.id 
-                FROM user_menu_items umi
-                LEFT JOIN small_business sb ON umi.menu_item_id = sb.id
-                LEFT JOIN kirana_store ks ON umi.menu_item_id = ks.id
-                LEFT JOIN clothing_garments cg ON umi.menu_item_id = cg.id
-                LEFT JOIN hotel_food hf ON umi.menu_item_id = hf.id
-                LEFT JOIN menu_items mi ON umi.menu_item_id = mi.id
-                WHERE umi.user_id = ? AND umi.menu_item_id != ? AND LOWER(TRIM(COALESCE(sb.name, ks.name, cg.name, hf.name, mi.name, ''))) = LOWER(TRIM(?))
+                FROM user_menu_items umi${src.joins}
+                WHERE umi.user_id = ? AND umi.menu_item_id != ? AND LOWER(TRIM(${src.col('name', "''")})) = LOWER(TRIM(?))
                 LIMIT 1
             `, [userId, menuItemId, targetItem.name]);
 

@@ -7,6 +7,7 @@ import { generateToken } from '../utils/helpers.js';
 import { normalizePhone, isPhoneEmail } from '../utils/phone.js';
 import Otp from '../models/Otp.js';
 import { paymentFieldsFromBody } from '../utils/paymentModes.js';
+import { shopTypeFields } from '../models/CatalogV2.js';
 
 export const checkAvailability = async (req, res, next) => {
     try {
@@ -128,11 +129,10 @@ export const register = async (req, res, next) => {
                 }
                 // The details typed this time replace the ones from the first try
                 try {
-                    const rawType = String(req.body.business_type || '').trim().toLowerCase();
-                    const allowedTypes = ['small_business', 'kirana_grocery', 'clothing_garments', 'hotel_food'];
                     const updates = {};
                     if (shopName) updates.name = shopName;
-                    if (allowedTypes.includes(rawType)) updates.business_type = rawType;
+                    const typeFields = await shopTypeFields(req.body.business_type, { strict: true });
+                    if (typeFields) Object.assign(updates, typeFields);
                     Object.assign(updates, paymentFields);
                     if (Object.keys(updates).length > 0) await Shop.update(existing.id, updates);
                 } catch (shopError) {
@@ -158,15 +158,15 @@ export const register = async (req, res, next) => {
 
         // Create default shop
         try {
-            const rawType = String(req.body.business_type || '').trim().toLowerCase();
-            const allowedTypes = ['small_business', 'kirana_grocery', 'clothing_garments', 'hotel_food'];
-            const business_type = allowedTypes.includes(rawType) ? rawType : 'small_business';
+            // today's four types, or (dynamic catalog) any shop type the admin offers at sign-up
+            const typeFields = await shopTypeFields(req.body.business_type);
+            const business_type = typeFields.business_type;
 
             await Shop.create({
                 user_id: user.id,
                 name: shopName || `${name}'s Shop`,
                 phone,
-                business_type,
+                ...typeFields,
                 ...paymentFields
             });
             console.log('✅ Default shop created with category:', business_type);
