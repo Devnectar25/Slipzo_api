@@ -143,7 +143,7 @@ app.get('/api/plans', getPublicPlans);
 // Root & Health check endpoints
 app.get('/', (req, res) => {
     res.json({
-        name: 'Slipzen API Server',
+        name: 'Billqt API Server',
         status: 'online',
         version: '1.0.0',
         health: '/api/health'
@@ -152,7 +152,7 @@ app.get('/', (req, res) => {
 
 app.get('/api', (req, res) => {
     res.json({
-        name: 'Slipzen API',
+        name: 'Billqt API',
         status: 'healthy',
         timestamp: new Date().toISOString()
     });
@@ -181,7 +181,7 @@ app.use(errorHandler);
 
 if (!process.env.VERCEL) {
     app.listen(PORT, '0.0.0.0', () => {
-        console.log(`🚀 Slipzo backend running on http://127.0.0.1:${PORT}`);
+        console.log(`🚀 Billqt backend running on http://127.0.0.1:${PORT}`);
         console.log(`📦 Environment: ${process.env.NODE_ENV || 'development'}`);
         console.log(`🔗 API URL: http://127.0.0.1:${PORT}/api`);
     });
