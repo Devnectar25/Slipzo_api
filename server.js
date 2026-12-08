@@ -69,6 +69,7 @@ const allowedOrigins = [
     'https://slipzo.vercel.app',
     'https://slipzo.in',
     'https://www.slipzo.in',
+    'https://billqt.vercel.app',
     ...envOrigins
 ].filter(Boolean);
 
