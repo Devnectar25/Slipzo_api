@@ -1,5 +1,7 @@
 import User from '../models/User.js';
 import ShopStaff from '../models/ShopStaff.js';
+import Branch from '../models/Branch.js';
+import { getEntitlements } from '../utils/planEntitlements.js';
 import { verifyToken } from '../utils/helpers.js';
 
 // Fast in-memory user cache to eliminate 150-300ms DB roundtrip on every API request
@@ -124,7 +126,7 @@ const applyIdentity = async (req, res, user) => {
             return false;
         }
     }
-    if (!owner) return true;
+    if (!owner) return await applyBranch(req, res, user, path);
 
     if (!isAllowedForStaff(req)) {
         res.status(403).json({ detail: 'Only the shop owner can do this.' });
@@ -132,6 +134,35 @@ const applyIdentity = async (req, res, user) => {
     }
     req.user = owner;
     req.staffOf = { shop_name: owner.shop?.name || owner.name || 'Shop', shop_id: owner.id };
+    return true;
+};
+
+// ---------- Plan C branches ----------
+// The main owner works in one of their branches by sending its id (header X-Billqt-Branch). From here on the request
+// acts as that branch's account, so every feature uses the branch's own data. Who is signed in, the plan and payments
+// (/api/auth, /api/subscriptions), notifications and the branch list itself stay the owner's.
+const BRANCH_EXEMPT = /^\/api\/(auth|subscriptions|branches|salary|push|notifications|errors|contact|admin)(\/|$)/;
+const applyBranch = async (req, res, user, path) => {
+    const raw = req.headers['x-billqt-branch'];
+    const branchId = typeof raw === 'string' ? raw.trim() : '';
+    if (!branchId || branchId === 'main' || BRANCH_EXEMPT.test(path)) return true;
+    const branch = await Branch.findForOwner(user.id, branchId);
+    if (!branch) {
+        res.status(409).json({ code: 'BRANCH_GONE', detail: 'This branch is no longer available. Switching back to your main shop.' });
+        return false;
+    }
+    const ent = await getEntitlements(user.id);
+    if (!ent.multi_branch || ent.needs_plan) {
+        res.status(403).json({ code: 'BRANCH_PLAN', detail: 'Branches are part of Plan C. Your branches are kept; renew or upgrade to open them.' });
+        return false;
+    }
+    const branchUser = await getCachedUser(branch.branch_user_id);
+    if (!branchUser) {
+        res.status(409).json({ code: 'BRANCH_GONE', detail: 'This branch is no longer available. Switching back to your main shop.' });
+        return false;
+    }
+    req.user = branchUser;
+    req.branch = { id: branch.id, name: branch.name, owner_id: user.id };
     return true;
 };
 

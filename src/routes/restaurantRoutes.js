@@ -1,10 +1,12 @@
 import express from 'express';
 import { authMiddleware } from '../middleware/auth.js';
+import { requirePlan, requireFeature } from '../utils/planEntitlements.js';
 import { getTables, updateTable, resetTable, resetAllTables, releaseOldTables, setupTables } from '../controllers/restaurantTableController.js';
 
 const router = express.Router();
 
 router.use(authMiddleware);
+router.use(requirePlan({ reads: true }));
 
 // Supports both direct paths and sub-paths
 router.get('/', getTables);

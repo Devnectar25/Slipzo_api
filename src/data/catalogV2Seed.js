@@ -41,7 +41,7 @@ export const SEED_CATEGORIES = [
     },
     "default_has_inventory": true,
     "default_has_tables": false,
-    "default_has_khata": false,
+    "default_has_khata": true,
     "default_has_token": false
   },
   {
@@ -56,7 +56,7 @@ export const SEED_CATEGORIES = [
     },
     "default_has_inventory": false,
     "default_has_tables": true,
-    "default_has_khata": false,
+    "default_has_khata": true,
     "default_has_token": false
   }
 ]
@@ -101,7 +101,7 @@ export const SEED_SHOP_TYPES = [
     "legacy_table": "kirana_store",
     "has_inventory": true,
     "has_tables": false,
-    "has_khata": false,
+    "has_khata": true,
     "has_token": false
   },
   {
@@ -122,7 +122,7 @@ export const SEED_SHOP_TYPES = [
     "legacy_table": "clothing_garments",
     "has_inventory": true,
     "has_tables": false,
-    "has_khata": false,
+    "has_khata": true,
     "has_token": false
   },
   {
@@ -143,7 +143,7 @@ export const SEED_SHOP_TYPES = [
     "legacy_table": "hotel_food",
     "has_inventory": false,
     "has_tables": true,
-    "has_khata": false,
+    "has_khata": true,
     "has_token": false
   }
 ]

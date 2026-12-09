@@ -47,6 +47,10 @@ async function migrationApplied(version) {
 export const catalogV2TablesReady = () => migrationApplied('2026_12_v2_003_seed_and_backfill');
 /** shops.shop_type_id exists (migration 004) */
 export const shopTypeColumnReady = () => migrationApplied('2026_12_v2_004_shops');
+/** shop_type_linked_categories exists (migration 005) */
+export const linkedCategoriesReady = () => migrationApplied('2026_12_v2_005_linked_categories');
+/** shop_type_links exists (migration 006): categories and shop types a shop type also shows */
+export const shopTypeLinksReady = () => migrationApplied('2026_12_v2_006_shop_type_links');
 
 export const resetCatalogV2Cache = () => {
     readyCache = { at: 0, ok: false };
@@ -345,6 +349,44 @@ const MIGRATIONS = [
             );
             total += r?.rowCount ?? r?.changes ?? 0;
             log(`shops linked to their shop type: ${total}`);
+        }
+    },
+    {
+        // a shop type can also show every product of other main categories, after its own (admin: "Also show products from")
+        version: '2026_12_v2_005_linked_categories',
+        run: async () => {
+            await query(`CREATE TABLE IF NOT EXISTS shop_type_linked_categories (
+                shop_type_id TEXT NOT NULL REFERENCES shop_types(id) ON DELETE CASCADE,
+                business_category_id TEXT NOT NULL REFERENCES business_categories(id) ON DELETE CASCADE,
+                sort_order INTEGER DEFAULT 0,
+                created_at ${T()} DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (shop_type_id, business_category_id)
+            )`);
+        }
+    },
+    {
+        // what a shop type shows after its own products, in one order: whole main categories (kind 'category') and
+        // other shop types' products (kind 'shop_type': their dedicated ones plus their category's common ones).
+        // Replaces shop_type_linked_categories, whose rows are copied here (that table is left as it is).
+        version: '2026_12_v2_006_shop_type_links',
+        run: async ({ log }) => {
+            await query(`CREATE TABLE IF NOT EXISTS shop_type_links (
+                shop_type_id TEXT NOT NULL REFERENCES shop_types(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('category', 'shop_type')),
+                source_id TEXT NOT NULL,
+                sort_order INTEGER DEFAULT 0,
+                created_at ${T()} DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (shop_type_id, kind, source_id)
+            )`);
+            const old = (await query('SELECT * FROM shop_type_linked_categories').catch(() => [])) || [];
+            for (const r of old) {
+                await query(
+                    `INSERT INTO shop_type_links (shop_type_id, kind, source_id, sort_order) VALUES (?, 'category', ?, ?)
+                     ON CONFLICT DO NOTHING`,
+                    [r.shop_type_id, r.business_category_id, Number(r.sort_order) || 0]
+                );
+            }
+            log(`category links copied: ${old.length}`);
         }
     }
 ];

@@ -61,7 +61,8 @@ adminCatalogV2Router.get('/catalog-v2/status', ...admin, async (req, res) => {
 
 adminCatalogV2Router.get('/catalog-v2/overview', ...admin, async (req, res) => {
     try {
-        return res.json({ categories: await AdminCatalogV2.overview(), enabled: await catalogV2Enabled() });
+        const { categories, links_ready } = await AdminCatalogV2.overview();
+        return res.json({ categories, links_ready, enabled: await catalogV2Enabled() });
     } catch (err) { return fail(res, err, 'Failed to load the catalog setup'); }
 });
 
@@ -108,6 +109,14 @@ adminCatalogV2Router.put('/catalog-v2/shop-types/:id/products', ...admin, async 
     } catch (err) { return fail(res, err, 'Failed to save the products of this shop type'); }
 });
 
+// products of other main categories, copied in (or assigned) for this shop type: { product_ids: [...] }
+adminCatalogV2Router.post('/catalog-v2/shop-types/:id/import', ...admin, async (req, res) => {
+    try {
+        const out = await AdminCatalogV2.importToShopType(req.params.id, req.body?.product_ids);
+        return out ? res.json(out) : res.status(404).json({ detail: 'Shop type not found' });
+    } catch (err) { return fail(res, err, 'Failed to add the products'); }
+});
+
 // ---- product groups
 adminCatalogV2Router.post('/catalog-v2/groups', ...admin, async (req, res) => {
     try {
@@ -132,10 +141,39 @@ adminCatalogV2Router.get('/catalog-v2/products', ...admin, async (req, res) => {
     try {
         const q = req.query;
         return res.json(await AdminCatalogV2.listProducts({
-            category_id: String(q.category_id || ''), shop_type_id: String(q.shop_type_id || ''), scope: String(q.scope || 'all'),
+            category_id: String(q.category_id || ''), exclude_category_id: String(q.exclude_category_id || ''), shop_type_id: String(q.shop_type_id || ''), scope: String(q.scope || 'all'),
             search: String(q.search || ''), status: String(q.status || 'all'), page: q.page, limit: q.limit
         }));
     } catch (err) { return fail(res, err, 'Failed to load products'); }
+});
+adminCatalogV2Router.post('/catalog-v2/products/bulk', ...admin, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        const sanitizedItems = await Promise.all(rawItems.map(async (item) => {
+            if (!item || typeof item !== 'object') return item;
+            if (!item.image_url) return { ...item, image_url: item.image_url === '' ? '' : undefined };
+            try {
+                const validated = await image(item.image_url, 'products', item.name);
+                return { ...item, image_url: validated };
+            } catch (err) {
+                // Keep row in bulk handler with explicit validation failure rather than aborting entire batch
+                return { ...item, _imageError: err.message };
+            }
+        }));
+        const invalidImageRows = sanitizedItems
+            .map((it, idx) => (it?._imageError ? { row: Number(it.rowNumber) || idx + 1, name: it.name || `Row ${idx + 1}`, error: it._imageError } : null))
+            .filter(Boolean);
+        const validItems = sanitizedItems.filter((it) => !it?._imageError);
+        const result = validItems.length > 0
+            ? await AdminCatalogV2.bulkSaveProducts({ ...body, items: validItems })
+            : { created: 0, updated: 0, skipped: 0, failed: 0, errors: [] };
+        return res.status(200).json({
+            ...result,
+            failed: result.failed + invalidImageRows.length,
+            errors: [...invalidImageRows, ...(result.errors || [])].slice(0, 100)
+        });
+    } catch (err) { return fail(res, err, 'Failed to bulk import products'); }
 });
 adminCatalogV2Router.post('/catalog-v2/products', ...admin, async (req, res) => {
     try {

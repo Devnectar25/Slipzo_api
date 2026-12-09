@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import Khata, { KINDS } from '../models/Khata.js';
 import { supabase } from '../config/database.js';
+import { PLANS_ENABLED, getEntitlements, khataMonths } from '../utils/planEntitlements.js';
 
 // Khata book API. Everything is keyed on req.user.id, which for a worker is the shop owner (middleware/auth.js), so a
 // worker at the counter writes into the owner's khata. Deleting is for the owner only.
@@ -9,9 +10,19 @@ const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DATE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 const MAX_AMOUNT = 1e7;
 
-const thisMonth = () => new Date().toISOString().slice(0, 7);
+// this month in India (the shops' time), so it changes at their midnight
+const thisMonth = () => new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 7);
 const monthOf = (req) => (MONTH.test(String(req.query.month || '')) ? String(req.query.month) : thisMonth());
 const clean = (v, max) => String(v ?? '').trim().slice(0, max);
+
+// Yearly plans: Plan B opens last month and this month, Plan C every month of its plan year (utils/planEntitlements.js).
+// null: any month (plans off, or an account from before the plans).
+const allowedMonths = async (req) => (PLANS_ENABLED ? khataMonths(await getEntitlements(req.user.id)) : null);
+const monthRefused = (res, months) => res.status(403).json({
+    code: 'PLAN_KHATA_MONTH',
+    detail: 'This month is not part of your plan\'s khata. Upgrade your plan to see older months.',
+    months
+});
 const isStaff = (req) => Boolean(req.staffOf);
 
 const customerInput = (body) => {
@@ -25,7 +36,9 @@ const customerInput = (body) => {
 
 export const getMonth = async (req, res, next) => {
     try {
-        res.json(await Khata.monthSummary(req.user.id, monthOf(req)));
+        const months = await allowedMonths(req);
+        if (months && !months.includes(monthOf(req))) return monthRefused(res, months);
+        res.json({ ...(await Khata.monthSummary(req.user.id, monthOf(req))), allowed_months: months });
     } catch (err) { next(err); }
 };
 
@@ -41,6 +54,8 @@ export const getCustomer = async (req, res, next) => {
     try {
         const customer = await Khata.findCustomer(req.user.id, req.params.id);
         if (!customer) return res.status(404).json({ detail: 'Customer not found' });
+        const months = await allowedMonths(req);
+        if (months && !months.includes(monthOf(req))) return monthRefused(res, months);
         res.json({ customer, ...(await Khata.customerMonth(req.user.id, customer.id, monthOf(req))) });
     } catch (err) { next(err); }
 };
@@ -76,6 +91,8 @@ export const addEntry = async (req, res, next) => {
         if (!KINDS.includes(kind)) return res.status(400).json({ detail: 'Choose credit or payment' });
         if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ detail: 'Amount must be more than 0' });
         if (amount > MAX_AMOUNT) return res.status(400).json({ detail: 'Amount is too large' });
+        const months = await allowedMonths(req);
+        if (months && !months.includes(entryDate.slice(0, 7))) return monthRefused(res, months);
         const entry = await Khata.addEntry(req.user.id, customer.id, {
             kind,
             amount,
@@ -146,5 +163,19 @@ export const uploadStatement = async (req, res, next) => {
         }
         const { data } = supabase.storage.from(bucket).getPublicUrl(path);
         res.status(201).json({ url: data?.publicUrl || '' });
+    } catch (err) { next(err); }
+};
+
+/**
+ * GET /khata/year: Plan C's whole-year khata, every customer month by month across the plan year (the plan year starts
+ * on the day the account was registered). Other plans: 403.
+ */
+export const getYear = async (req, res, next) => {
+    try {
+        const ent = PLANS_ENABLED ? await getEntitlements(req.user.id) : null;
+        if (!ent || ent.khata_months !== 'year') {
+            return res.status(403).json({ code: 'PLAN_FEATURE', feature: 'khata_year', detail: 'The whole-year khata is part of Plan C. Upgrade your plan to see it.' });
+        }
+        res.json(await Khata.yearSummary(req.user.id, khataMonths(ent)));
     } catch (err) { next(err); }
 };

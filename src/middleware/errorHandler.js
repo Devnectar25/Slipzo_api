@@ -46,6 +46,8 @@ export const errorHandler = (err, req, res, next) => {
     // 4xx messages are written for the user. A 5xx message can contain SQL, table names or file paths: log it, don't send it.
     const detailMessage = statusCode >= 500 ? 'Something went wrong on our side. Please try again.' : (err.detail || err.message || 'Request failed');
     res.status(statusCode).json({
-        detail: detailMessage
+        detail: detailMessage,
+        // e.g. PLAN_FEATURE / PLAN_REQUIRED (utils/planEntitlements.js): the app shows "upgrade" for these
+        ...(statusCode < 500 && typeof err.code === 'string' && /^PLAN_/.test(err.code) ? { code: err.code, feature: err.feature } : {})
     });
 };

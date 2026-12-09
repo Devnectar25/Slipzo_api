@@ -54,7 +54,7 @@ export const inviteStaff = async (req, res, next) => {
             account = await User.findByEmail(email);
             if (!account) {
                 return res.status(404).json({
-                    detail: 'No Billqt account found with this email. Ask your worker to sign up first, then add them again.',
+                    detail: 'No BillQT account found with this email. Ask your worker to sign up first, then add them again.',
                     not_registered: true,
                     email
                 });
@@ -84,7 +84,7 @@ export const inviteStaff = async (req, res, next) => {
                 } else {
                     // an error status: apps that do not know these fields took a 200 for "worker added"
                     return res.status(404).json({
-                        detail: `No Billqt account found with this mobile number. You can register them as a new staff member now.`,
+                        detail: `No BillQT account found with this mobile number. You can register them as a new staff member now.`,
                         not_registered: true,
                         requires_registration: true,
                         phone

@@ -9,10 +9,12 @@ import {
     getCustomerBills
 } from '../controllers/customerController.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { requirePlan, requireFeature } from '../utils/planEntitlements.js';
 
 const router = express.Router();
 
 router.use(authMiddleware);
+router.use(requirePlan({ reads: true }));
 
 router.get('/', getCustomers);
 router.get('/stats', getCustomerStats);

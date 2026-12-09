@@ -3,7 +3,7 @@ import { query, queryOne, insert, update } from '../config/database.js';
 import { normalizeUnit } from '../utils/units.js';
 import { normalizeGstRate } from '../utils/gst.js';
 import { catalogV2Enabled } from '../config/catalogV2.js';
-import { resolveShopType } from './CatalogV2.js';
+import { resolveShopType, linkVisibilitySql } from './CatalogV2.js';
 
 // Where a menu row's product comes from. Old catalog: one of five tables (the id says which). Dynamic catalog
 // (CATALOG_V2): catalog_products first; the old tables stay joined as a fallback until they are retired.
@@ -110,17 +110,19 @@ export default class UserMenuItem {
             // (older custom items were often saved under the wrong type and would otherwise stay hidden)
             const st = src.v2 ? await resolveShopType(businessType, { fallback: false }) : null;
             if (st) {
-                // dynamic catalog: the products this shop type sees (dedicated to it, or common in its category)
+                // dynamic catalog: the products this shop type sees (dedicated to it, common in its category, or any
+                // product of a main category or shop type the admin linked to it)
+                const { sql: linkedSql, params: linked } = linkVisibilitySql(st, 'cp');
                 sql += ` AND (
                     (cp.id IS NOT NULL AND (
                         EXISTS (SELECT 1 FROM product_shop_type_assignments a WHERE a.product_id = cp.id AND a.shop_type_id = ?)
-                        OR (cp.scope = 'common' AND cp.business_category_id = ?)
+                        OR (cp.scope = 'common' AND cp.business_category_id = ?)${linkedSql}
                     ))
                     OR (cp.id IS NULL AND LOWER(${legacyType}) = LOWER(?))
                     OR sb.user_id = umi.user_id
                     OR mi.user_id = umi.user_id
                 )`;
-                params.push(st.id, st.business_category_id, businessType.trim());
+                params.push(st.id, st.business_category_id, ...linked, businessType.trim());
             } else {
                 sql += ` AND (
                     LOWER(${legacyType}) = LOWER(?)

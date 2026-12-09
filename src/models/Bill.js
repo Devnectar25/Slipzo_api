@@ -279,7 +279,7 @@ export default class Bill {
     }
 
     static async findByUserId(userId, options = {}) {
-        const { page, limit, search, payment_mode, daysLimit, fromDate, is_saved } = options;
+        const { page, limit, search, payment_mode, daysLimit, fromDate, toDate, is_saved } = options;
 
         let baseSql = '';
         let params = [];
@@ -303,6 +303,10 @@ export default class Bill {
             itemsFetchMode = 'both';
         }
 
+        if (toDate) {
+            baseSql += ` AND created_at < ?`;
+            params.push(toDate);
+        }
         if (fromDate) {
             baseSql += ` AND created_at >= ?`;
             params.push(fromDate);
@@ -511,6 +515,78 @@ export default class Bill {
             sgst: r2(total - cgst),
             taxable: r2(taxable),
             by_rate: [...byRate.values()].sort((a, b) => a.rate - b.rate).map((g) => ({ rate: g.rate, taxable: r2(g.taxable), gst: r2(g.gst) }))
+        };
+    }
+
+    /**
+     * GST report for bills made in [fromIso, toIso): GST in each bill comes from its lines (each line's amount includes
+     * GST at its rate; the bill total after discount is spread over its lines), the same way as the dashboard's GST.
+     * { summary, by_rate, months (one row per India month), bills (one row per bill with GST, newest first) }
+     */
+    static async getGstReport(userId, fromIso, toIso) {
+        const range = [userId, fromIso, toIso, userId, fromIso, toIso];
+        const [bills, lines] = await Promise.all([
+            query(
+                `SELECT id, number, customer_name, total, created_at FROM saved_bills WHERE user_id = ? AND created_at >= ? AND created_at < ?
+                 UNION ALL
+                 SELECT id, number, customer_name, total, created_at FROM print_bills WHERE user_id = ? AND created_at >= ? AND created_at < ?`,
+                range
+            ).catch(() => []),
+            query(
+                `SELECT si.bill_id, si.amount, si.gst_rate FROM saved_bill_items si JOIN saved_bills b ON b.id = si.bill_id
+                    WHERE b.user_id = ? AND b.created_at >= ? AND b.created_at < ?
+                 UNION ALL
+                 SELECT pi.bill_id, pi.amount, pi.gst_rate FROM print_bill_items pi JOIN print_bills b ON b.id = pi.bill_id
+                    WHERE b.user_id = ? AND b.created_at >= ? AND b.created_at < ?`,
+                range
+            ).catch(() => [])
+        ]);
+        const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+        const list = bills || [];
+        const linesOf = new Map();
+        for (const l of lines || []) {
+            if (!linesOf.has(l.bill_id)) linesOf.set(l.bill_id, []);
+            linesOf.get(l.bill_id).push(l);
+        }
+        const IST = 330 * 60 * 1000;
+        const monthOf = (at) => new Date(new Date(at).getTime() + IST).toISOString().slice(0, 7);
+        const months = new Map();
+        const rows = [];
+        for (const b of list) {
+            const g = Bill.summarizeGst([b], linesOf.get(b.id) || []);
+            const key = monthOf(b.created_at);
+            const m = months.get(key) || { month: key, bills: 0, gst_bills: 0, sales: 0, taxable: 0, cgst: 0, sgst: 0, gst: 0 };
+            m.bills += 1;
+            m.sales += Number(b.total || 0);
+            if (g.total > 0) {
+                m.gst_bills += 1;
+                m.taxable += g.taxable; m.cgst += g.cgst; m.sgst += g.sgst; m.gst += g.total;
+                rows.push({
+                    id: b.id, number: b.number || '', customer: b.customer_name || '', date: b.created_at,
+                    taxable: g.taxable, cgst: g.cgst, sgst: g.sgst, gst: g.total, total: r2(b.total),
+                    rates: g.by_rate.map((x) => x.rate)
+                });
+            }
+            months.set(key, m);
+        }
+        const all = Bill.summarizeGst(list, lines || []);
+        const sales = list.reduce((a, b) => a + Number(b.total || 0), 0);
+        rows.sort((a, b) => new Date(b.date) - new Date(a.date));
+        return {
+            summary: {
+                bills: list.length,
+                gst_bills: rows.length,
+                sales: r2(sales),
+                taxable: all.taxable,
+                cgst: all.cgst,
+                sgst: all.sgst,
+                gst: all.total
+            },
+            by_rate: all.by_rate.map((x) => ({ ...x, cgst: r2(x.gst / 2), sgst: r2(x.gst - r2(x.gst / 2)) })),
+            months: [...months.values()].sort((a, b) => a.month.localeCompare(b.month)).map((m) => ({
+                ...m, sales: r2(m.sales), taxable: r2(m.taxable), cgst: r2(m.cgst), sgst: r2(m.sgst), gst: r2(m.gst)
+            })),
+            bills: rows
         };
     }
 

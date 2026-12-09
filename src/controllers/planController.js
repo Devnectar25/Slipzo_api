@@ -1,4 +1,26 @@
 import { query } from '../config/database.js';
+import { loadShopTypes } from '../models/CatalogV2.js';
+import { catalogV2TablesReady } from '../config/catalogV2.js';
+
+const parseList = (v) => {
+  if (Array.isArray(v)) return v;
+  try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch (_) { return []; }
+};
+
+// The shop types a plan is for, by name (Plan A: the token-based ones), for its card
+const CATEGORY_FALLBACK = { token_based: ['Cafe, Tea & Snacks'], inventory: ['Kirana / Grocery', 'Cloth & Garments'], pos: ['Hotel / Restaurant'] };
+const shopTypeNamesFor = async (categories) => {
+  if (!categories.length) return [];
+  try {
+    if (await catalogV2TablesReady()) {
+      const names = (await loadShopTypes())
+        .filter((t) => !t.deleted && t.is_active && categories.includes(t.category?.code))
+        .map((t) => t.name);
+      if (names.length) return names;
+    }
+  } catch (_) { /* the names below */ }
+  return categories.flatMap((c) => CATEGORY_FALLBACK[c] || []);
+};
 
 // Helper to safely parse features JSON
 const parseFeatures = (feat) => {
@@ -22,15 +44,22 @@ export const getPublicPlans = async (req, res, next) => {
       `SELECT * FROM plans WHERE status = 'active' ORDER BY sort_order ASC, created_at ASC`
     );
 
-    const plans = (rows || []).map(p => ({
-      ...p,
-      price: Number(p.price || 0),
-      original_price: p.original_price ? Number(p.original_price) : null,
-      prints_count: Number(p.prints_count || 0),
-      duration_months: Number(p.duration_months || 0),
-      is_popular: Boolean(p.is_popular === true || p.is_popular === 1 || p.is_popular === '1'),
-      features: parseFeatures(p.features)
-    }));
+    const plans = [];
+    for (const p of rows || []) {
+      const allowed = parseList(p.allowed_categories);
+      plans.push({
+        ...p,
+        price: Number(p.price || 0),
+        original_price: p.original_price ? Number(p.original_price) : null,
+        prints_count: Number(p.prints_count || 0),
+        duration_months: Number(p.duration_months || 0),
+        is_popular: Boolean(p.is_popular === true || p.is_popular === 1 || p.is_popular === '1'),
+        features: parseFeatures(p.features),
+        tier: p.tier || null,
+        allowed_categories: allowed,
+        allowed_shop_types: await shopTypeNamesFor(allowed)
+      });
+    }
 
     const timePlans = plans.filter(p => p.plan_type === 'time');
     const printPlans = plans.filter(p => p.plan_type === 'print');
@@ -283,6 +312,13 @@ export const deletePlan = async (req, res, next) => {
       return res.status(404).json({ detail: 'Plan not found' });
     }
 
+    // a plan that was bought is archived instead (its purchases, and the plans still running, keep pointing at it)
+    const bought = await query('SELECT id FROM subscriptions WHERE plan_id = ? LIMIT 1', [id]).catch(() => []);
+    if ((bought && bought.length) || existing[0].tier) {
+      await query(`UPDATE plans SET status = 'archived', is_popular = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [false, id]);
+      console.log(`🗄️ Admin archived plan [${id}] (it was bought, so it is kept)`);
+      return res.json({ success: true, archived: true, message: 'This plan was bought before, so it was archived instead of deleted.' });
+    }
     await query(`DELETE FROM plans WHERE id = ?`, [id]);
     console.log(`🗑️ Admin deleted plan [${id}]`);
 

@@ -17,6 +17,9 @@ import menuRoutes from './src/routes/menuRoutes.js';
 import smallBusinessRoutes from './src/routes/smallBusinessRoutes.js';
 import contactRoutes from './src/routes/contactRoutes.js';
 import subscriptionRoutes from './src/routes/subscriptionRoutes.js';
+import branchRoutes from './src/routes/branchRoutes.js';
+import salaryRoutes from './src/routes/salaryRoutes.js';
+import expenseRoutes from './src/routes/expenseRoutes.js';
 import adminRoutes from './src/routes/adminRoutes.js';
 import { shopTypesRouter, adminCatalogV2Router } from './src/routes/catalogV2Routes.js';
 import restaurantRoutes from './src/routes/restaurantRoutes.js';
@@ -97,7 +100,7 @@ const corsOptions = {
     credentials: true,
     maxAge: 86400,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie']
+    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'X-Billqt-Branch']
 };
 
 app.use(cors(corsOptions));
@@ -139,6 +142,9 @@ app.use('/api/menu', menuRoutes);
 app.use('/api/small-business', smallBusinessRoutes);
 app.use('/api/contact', contactRoutes);
 app.use('/api/subscriptions', subscriptionRoutes);
+app.use('/api/branches', branchRoutes);
+app.use('/api/salary', salaryRoutes);
+app.use('/api/expenses', expenseRoutes);
 app.use('/api/shop-types', shopTypesRouter);
 app.use('/api/admin', adminCatalogV2Router);
 app.use('/api/admin', adminRoutes);
@@ -152,7 +158,7 @@ app.get('/api/plans', getPublicPlans);
 // Root & Health check endpoints
 app.get('/', (req, res) => {
     res.json({
-        name: 'Billqt API Server',
+        name: 'BillQT API Server',
         status: 'online',
         version: '1.0.0',
         health: '/api/health'
@@ -161,7 +167,7 @@ app.get('/', (req, res) => {
 
 app.get('/api', (req, res) => {
     res.json({
-        name: 'Billqt API',
+        name: 'BillQT API',
         status: 'healthy',
         timestamp: new Date().toISOString()
     });
@@ -190,7 +196,7 @@ app.use(errorHandler);
 
 if (!process.env.VERCEL) {
     app.listen(PORT, '0.0.0.0', () => {
-        console.log(`🚀 Billqt backend running on http://127.0.0.1:${PORT}`);
+        console.log(`🚀 BillQT backend running on http://127.0.0.1:${PORT}`);
         console.log(`📦 Environment: ${process.env.NODE_ENV || 'development'}`);
         console.log(`🔗 API URL: http://127.0.0.1:${PORT}/api`);
     });

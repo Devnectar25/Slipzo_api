@@ -588,8 +588,10 @@ router.get('/users', adminAuthMiddleware, adminCan('users'), async (req, res) =>
         `;
 
         const params = [];
+        // Plan C branch accounts (models/Branch.js) belong to their owner's shop: not listed as shops of their own
+        sql += ` WHERE COALESCE(u.email, '') NOT LIKE '%@branch.billqt.invalid'`;
         if (search) {
-            sql += ` WHERE u.name LIKE ? OR u.email LIKE ? OR s.name LIKE ? OR s.phone LIKE ?`;
+            sql += ` AND (u.name LIKE ? OR u.email LIKE ? OR s.name LIKE ? OR s.phone LIKE ?)`;
             params.push(search, search, search, search);
         }
 
