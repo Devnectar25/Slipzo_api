@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne, isPostgres } from '../config/database.js';
-import { catalogV2TablesReady, pickGroup } from '../config/catalogV2.js';
+import { catalogV2TablesReady, shopTypeLinksReady, pickGroup } from '../config/catalogV2.js';
 import { loadShopTypes, clearShopTypesCache, productGroupsFor } from './CatalogV2.js';
 
 // Admin side of the dynamic catalog (docs/multi-business-architecture.md §6): business categories, shop types, product
@@ -110,6 +110,10 @@ export default class AdminCatalogV2 {
             "SELECT business_category_id, COUNT(*) AS n FROM catalog_products WHERE scope = 'common' AND deleted_at IS NULL GROUP BY business_category_id"
         )) || [];
         const commonCount = new Map(common.map((r) => [r.business_category_id, count(r)]));
+        const all = (await query(
+            'SELECT business_category_id, COUNT(*) AS n FROM catalog_products WHERE deleted_at IS NULL AND is_active GROUP BY business_category_id'
+        )) || [];
+        const allCount = new Map(all.map((r) => [r.business_category_id, count(r)]));
         const out = [];
         for (const c of cats) {
             const list = [];
@@ -122,9 +126,9 @@ export default class AdminCatalogV2 {
                     groups: await productGroupsFor(t.id, { all: true })
                 });
             }
-            out.push({ ...c, common_products: commonCount.get(c.id) || 0, shop_types: list });
+            out.push({ ...c, common_products: commonCount.get(c.id) || 0, active_products: allCount.get(c.id) || 0, shop_types: list });
         }
-        return out;
+        return { categories: out, links_ready: await shopTypeLinksReady() };
     }
 
     // ------------------------------------------------------------ business categories
@@ -227,8 +231,44 @@ export default class AdminCatalogV2 {
                 [uuidv4(), categoryId, id, bool(true), bool(true)]
             );
         }
+        if (body.links !== undefined) await AdminCatalogV2.setLinks(id, categoryId, body.links);
+        else if (body.linked_category_ids !== undefined) {
+            await AdminCatalogV2.setLinks(id, categoryId, (body.linked_category_ids || []).map((v) => ({ kind: 'category', id: v })));
+        }
         clearShopTypesCache();
         return (await loadShopTypes({ fresh: true })).find((t) => t.id === id) || null;
+    }
+
+    /**
+     * What this shop type also shows after its own products, in this order: whole main categories
+     * ({ kind: 'category', id }) and other shop types' products ({ kind: 'shop_type', id }). Only links are stored:
+     * no product is copied or changed.
+     */
+    static async setLinks(shopTypeId, ownCategoryId, links) {
+        if (!(await shopTypeLinksReady())) {
+            throw fail(409, 'Showing other categories needs the latest catalog migration. Run `npm run catalog:migrate` on the API first.');
+        }
+        const seen = new Set();
+        const wanted = [];
+        for (const l of Array.isArray(links) ? links : []) {
+            const kind = l?.kind === 'shop_type' ? 'shop_type' : (l?.kind === 'category' ? 'category' : null);
+            const id = text(l?.id, 64);
+            if (!kind || !id || seen.has(`${kind}:${id}`)) continue;
+            if ((kind === 'category' && id === ownCategoryId) || (kind === 'shop_type' && id === shopTypeId)) continue;
+            seen.add(`${kind}:${id}`);
+            wanted.push({ kind, id });
+        }
+        if (wanted.length > 30) throw fail(400, 'Choose at most 30.');
+        for (const l of wanted) {
+            const ok = l.kind === 'category'
+                ? await queryOne('SELECT id FROM business_categories WHERE id = ?', [l.id])
+                : await queryOne('SELECT id FROM shop_types WHERE id = ? AND deleted_at IS NULL', [l.id]);
+            if (!ok) throw fail(400, `One of the chosen ${l.kind === 'category' ? 'main categories' : 'shop types'} no longer exists.`);
+        }
+        await query('DELETE FROM shop_type_links WHERE shop_type_id = ?', [shopTypeId]);
+        for (const [i, l] of wanted.entries()) {
+            await query('INSERT INTO shop_type_links (shop_type_id, kind, source_id, sort_order) VALUES (?, ?, ?, ?)', [shopTypeId, l.kind, l.id, i]);
+        }
     }
 
     /** soft delete, only when no shop uses the type (otherwise it can only be switched off) */
@@ -309,11 +349,13 @@ export default class AdminCatalogV2 {
 
     // ------------------------------------------------------------ products
 
-    static async listProducts({ category_id = '', shop_type_id = '', scope = 'all', search = '', status = 'all', page = 1, limit = 50 } = {}) {
+    static async listProducts({ category_id = '', exclude_category_id = '', shop_type_id = '', scope = 'all', search = '', status = 'all', page = 1, limit = 50 } = {}) {
         await ready();
         const where = ['p.deleted_at IS NULL'];
         const params = [];
         if (category_id) { where.push('p.business_category_id = ?'); params.push(category_id); }
+        // "add from other categories": every main category but this one
+        if (exclude_category_id) { where.push('p.business_category_id <> ?'); params.push(exclude_category_id); }
         if (shop_type_id) {
             // what that shop type shows: its dedicated products, plus the category's common ones
             where.push(`(EXISTS (SELECT 1 FROM product_shop_type_assignments a WHERE a.product_id = p.id AND a.shop_type_id = ?)
@@ -408,7 +450,8 @@ export default class AdminCatalogV2 {
         );
         if (sameName) throw fail(400, `"${name}" is already in this main category. Assign that product to more shop types instead.`);
         if (barcode) {
-            const taken = await queryOne('SELECT id FROM catalog_products WHERE barcode = ? AND deleted_at IS NULL AND id <> ?', [barcode, id || '']);
+            // once per main category: the same packet can be in two categories (copied with "add from other categories")
+            const taken = await queryOne('SELECT id FROM catalog_products WHERE barcode = ? AND business_category_id = ? AND deleted_at IS NULL AND id <> ?', [barcode, categoryId, id || '']);
             if (taken) throw fail(400, `Barcode "${barcode}" is already assigned to another item.`);
         }
 
@@ -512,6 +555,58 @@ export default class AdminCatalogV2 {
     }
 
     /**
+     * "Add from other categories": shows products of any main category to this shop type. A product of the shop type's
+     * own category is just assigned. One of another category is copied into this category (name, picture, price,
+     * barcode, description; its group picked by name), unless this category already has a product of that name, which
+     * is then assigned instead. The copy is dedicated to this shop type and added at the end of its list.
+     * Returns { assigned, copied, already } counts.
+     */
+    static async importToShopType(shopTypeId, productIds) {
+        await ready();
+        const st = await queryOne('SELECT * FROM shop_types WHERE id = ? AND deleted_at IS NULL', [shopTypeId]);
+        if (!st) return null;
+        const ids = [...new Set((Array.isArray(productIds) ? productIds : []).map(String))].slice(0, 200);
+        if (!ids.length) throw fail(400, 'Pick at least one product');
+        const groups = await productGroupsFor(shopTypeId);
+        const out = { assigned: 0, copied: 0, already: 0 };
+        const assign = async (pid) => {
+            const have = await queryOne('SELECT 1 AS x FROM product_shop_type_assignments WHERE shop_type_id = ? AND product_id = ?', [shopTypeId, pid]);
+            if (have) { out.already += 1; return; }
+            const last = await queryOne('SELECT MAX(sort_order) AS m FROM product_shop_type_assignments WHERE shop_type_id = ?', [shopTypeId]);
+            await query(
+                'INSERT INTO product_shop_type_assignments (product_id, shop_type_id, business_category_id, sort_order) VALUES (?, ?, ?, ?)',
+                [pid, shopTypeId, st.business_category_id, (Number(last?.m) || 0) + 1]
+            );
+            out.assigned += 1;
+        };
+        for (const pid of ids) {
+            const src = await queryOne('SELECT * FROM catalog_products WHERE id = ? AND deleted_at IS NULL', [pid]);
+            if (!src) continue;
+            if (src.business_category_id === st.business_category_id) { await assign(src.id); continue; }
+            const same = await queryOne(
+                'SELECT id FROM catalog_products WHERE business_category_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND deleted_at IS NULL',
+                [st.business_category_id, src.name]
+            );
+            if (same) { await assign(same.id); continue; }
+            const id = uuidv4();
+            const group = groups.length ? pickGroup(groups, { category: src.category, name: src.name }) : null;
+            await query(
+                `INSERT INTO catalog_products (id, business_category_id, scope, product_group_id, category, name, name_i18n, description,
+                    brand, price, unit, gst_rate, barcode, barcode_type, barcode_active, image_url, sort_order, is_active, created_at, updated_at)
+                 VALUES (?, ?, 'dedicated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+                [id, st.business_category_id, group?.id || null, src.category || 'General', src.name, json(parseJson(src.name_i18n, {})),
+                    src.description || '', src.brand || null, Number(src.price) || 0, src.unit || null, src.gst_rate ?? null,
+                    src.barcode || null, src.barcode_type || 'INTERNAL', src.barcode_active ?? null, src.image_url || '',
+                    bool(true), now(), now()]
+            );
+            out.copied += 1;
+            await assign(id);
+            out.assigned -= 1; // counted as copied, not as an existing product assigned
+        }
+        return out;
+    }
+
+    /**
      * Sets a shop type's dedicated products and their order in one go: product_ids in the order they should show.
      * Products left out are unassigned from this shop type (they stay in the catalog).
      */
@@ -542,5 +637,164 @@ export default class AdminCatalogV2 {
             }
         }
         return { shop_type_id: shopTypeId, count: ids.length };
+    }
+
+    /**
+     * Bulk import products into a main category from parsed Excel / CSV rows.
+     * Supports per-row validation, automatic group matching by group name, scope ('dedicated' | 'common'),
+     * and duplicate_mode ('skip' | 'update').
+     */
+    static async bulkSaveProducts({ business_category_id, default_shop_type_ids = [], default_scope = 'dedicated', duplicate_mode = 'skip', items = [] }) {
+        await ready();
+        const categoryId = text(business_category_id, 64);
+        if (!categoryId || !(await queryOne('SELECT id FROM business_categories WHERE id = ?', [categoryId]))) {
+            throw fail(400, 'Choose a main category');
+        }
+        if (!Array.isArray(items) || items.length === 0) {
+            throw fail(400, 'No product rows provided for import.');
+        }
+        if (items.length > 250) {
+            throw fail(400, 'Import batch cannot exceed 250 rows per request.');
+        }
+
+        const mode = duplicate_mode === 'update' ? 'update' : 'skip';
+        const fallbackScope = ['dedicated', 'common'].includes(default_scope) ? default_scope : 'dedicated';
+        const allTypes = (await loadShopTypes({ fresh: true })).filter((t) => t.business_category_id === categoryId && !t.deleted);
+        const typeById = new Map(allTypes.map((t) => [t.id, t]));
+        const typeByToken = new Map();
+        for (const t of allTypes) {
+            typeByToken.set(String(t.id).toLowerCase(), t.id);
+            if (t.code) typeByToken.set(String(t.code).toLowerCase(), t.id);
+            if (t.name) typeByToken.set(String(t.name).toLowerCase(), t.id);
+        }
+
+        const defaultTypes = [...new Set((Array.isArray(default_shop_type_ids) ? default_shop_type_ids : []).map(String).filter((id) => typeById.has(id)))];
+        const allGroups = (await query('SELECT id, name, shop_type_id FROM product_groups WHERE business_category_id = ? AND is_active = ?', [categoryId, bool(true)])) || [];
+
+        const resolveGroupId = (rawGroup, rowShopTypeIds) => {
+            const gVal = text(rawGroup, 100);
+            if (!gVal) return undefined;
+            if (allGroups.some((g) => g.id === gVal)) return gVal;
+            const lower = gVal.toLowerCase();
+            // Prefer a group belonging to one of this row's assigned shop types
+            const preferred = allGroups.find((g) => String(g.name || '').trim().toLowerCase() === lower && rowShopTypeIds.includes(g.shop_type_id));
+            if (preferred) return preferred.id;
+            const anyMatch = allGroups.find((g) => String(g.name || '').trim().toLowerCase() === lower);
+            return anyMatch ? anyMatch.id : undefined;
+        };
+
+        const resolveShopTypeIds = (rawTypes) => {
+            if (Array.isArray(rawTypes) && rawTypes.length > 0) {
+                const resolved = rawTypes.map((x) => typeByToken.get(String(x || '').trim().toLowerCase())).filter(Boolean);
+                if (resolved.length > 0) return [...new Set(resolved)];
+            }
+            if (typeof rawTypes === 'string' && rawTypes.trim()) {
+                const resolved = rawTypes.split(',').map((s) => typeByToken.get(s.trim().toLowerCase())).filter(Boolean);
+                if (resolved.length > 0) return [...new Set(resolved)];
+            }
+            return defaultTypes;
+        };
+
+        let created = 0;
+        let updated = 0;
+        let skipped = 0;
+        const errors = [];
+
+        for (let i = 0; i < items.length; i += 1) {
+            const raw = items[i] || {};
+            const rowNum = Number(raw.rowNumber) || (i + 1);
+            const rowName = text(raw.name, 150);
+
+            try {
+                if (!rowName) throw fail(400, 'Item name is required');
+                const priceNum = Number(raw.price);
+                if (raw.price === '' || raw.price === null || raw.price === undefined || !Number.isFinite(priceNum) || priceNum < 0) {
+                    throw fail(400, 'Base price must be a non-negative number');
+                }
+
+                const rawScope = raw.scope !== undefined ? String(raw.scope).trim().toLowerCase() : '';
+                const rowScope = rawScope === 'common' ? 'common' : (rawScope === 'dedicated' ? 'dedicated' : fallbackScope);
+                let rowShopTypes = resolveShopTypeIds(raw.shop_type_ids ?? raw.shop_types);
+                if (rowScope === 'dedicated' && rowShopTypes.length === 0) {
+                    throw fail(400, 'No valid shop type selected for dedicated product.');
+                }
+
+                const barcode = raw.barcode !== undefined ? text(raw.barcode, 64) || null : null;
+                let existing = await queryOne(
+                    'SELECT id, scope FROM catalog_products WHERE business_category_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND deleted_at IS NULL LIMIT 1',
+                    [categoryId, rowName]
+                );
+                if (!existing && barcode) {
+                    existing = await queryOne(
+                        'SELECT id, scope FROM catalog_products WHERE barcode = ? AND business_category_id = ? AND deleted_at IS NULL LIMIT 1',
+                        [barcode, categoryId]
+                    );
+                }
+
+                if (existing) {
+                    if (mode === 'skip') {
+                        skipped += 1;
+                        continue;
+                    }
+                    // Preserve existing shop type assignments while adding any target shop types
+                    const currentAssn = ((await query('SELECT shop_type_id FROM product_shop_type_assignments WHERE product_id = ?', [existing.id])) || []).map((r) => r.shop_type_id);
+                    const mergedTypes = [...new Set([...currentAssn, ...rowShopTypes])];
+                    const resolvedGroupId = resolveGroupId(raw.group_name ?? raw.product_group_id, mergedTypes);
+
+                    const updateBody = {
+                        name: rowName,
+                        price: priceNum,
+                        scope: rawScope ? rowScope : existing.scope,
+                        category: raw.category !== undefined && String(raw.category).trim() ? raw.category : undefined,
+                        description: raw.description !== undefined ? raw.description : undefined,
+                        barcode: barcode !== null ? barcode : undefined,
+                        unit: raw.unit !== undefined ? raw.unit : undefined,
+                        gst_rate: raw.gst_rate !== undefined ? raw.gst_rate : undefined,
+                        name_i18n: raw.name_i18n !== undefined ? raw.name_i18n : undefined,
+                        is_active: raw.is_active !== undefined ? raw.is_active : undefined,
+                        ...(resolvedGroupId !== undefined ? { product_group_id: resolvedGroupId } : {}),
+                        ...(raw.image_url !== undefined && raw.image_url !== '' ? { image_url: raw.image_url } : {}),
+                        ...((rawScope || existing.scope) === 'dedicated' || mergedTypes.length > 0 ? { shop_type_ids: mergedTypes } : {})
+                    };
+                    await AdminCatalogV2.saveProduct(existing.id, updateBody);
+                    updated += 1;
+                    continue;
+                }
+
+                const resolvedGroupId = resolveGroupId(raw.group_name ?? raw.product_group_id, rowShopTypes);
+                const createBody = {
+                    business_category_id: categoryId,
+                    name: rowName,
+                    price: priceNum,
+                    category: raw.category !== undefined && String(raw.category).trim() ? raw.category : 'General',
+                    description: raw.description || '',
+                    barcode: barcode || '',
+                    unit: raw.unit || '',
+                    gst_rate: raw.gst_rate === '' || raw.gst_rate === undefined ? null : raw.gst_rate,
+                    name_i18n: raw.name_i18n || {},
+                    image_url: raw.image_url || '',
+                    scope: rowScope,
+                    shop_type_ids: rowScope === 'dedicated' ? rowShopTypes : [],
+                    is_active: raw.is_active !== undefined ? raw.is_active : true,
+                    ...(resolvedGroupId !== undefined ? { product_group_id: resolvedGroupId } : {})
+                };
+                await AdminCatalogV2.saveProduct(null, createBody);
+                created += 1;
+            } catch (err) {
+                errors.push({
+                    row: rowNum,
+                    name: rowName || `Row ${rowNum}`,
+                    error: err?.statusCode ? err.message : 'Failed to save product row'
+                });
+            }
+        }
+
+        return {
+            created,
+            updated,
+            skipped,
+            failed: errors.length,
+            errors: errors.slice(0, 100)
+        };
     }
 }

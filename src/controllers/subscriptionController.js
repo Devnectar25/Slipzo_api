@@ -4,6 +4,9 @@ import { v4 as uuidv4 } from 'uuid';
 import PrintLock, { billKey, cleanHolder } from '../models/PrintLock.js';
 import { query } from '../config/database.js';
 import { PRICING_ENABLED } from '../utils/features.js';
+import { PLANS_ENABLED, TIERS, getEntitlements, clearEntitlementsCache } from '../utils/planEntitlements.js';
+import Shop from '../models/Shop.js';
+import { resolveShopType } from '../models/CatalogV2.js';
 import { priceForPrints, MIN_PRINTS, MAX_PRINTS } from '../utils/pricing.js';
 import { verifyPayment, verifyRazorpaySignature, paymentsConfigured, unverifiedPaymentsAllowed, createOrder } from '../utils/razorpay.js';
 
@@ -32,6 +35,7 @@ const resolvePlanPricing = async (body) => {
       const prints = Math.max(0, Number(row.prints_count || 0));
       return {
         planRow: row,
+        tier: TIERS[row.tier] ? row.tier : null,
         planId: row.id,
         planName: row.name,
         price,
@@ -62,6 +66,48 @@ const resolvePlanPricing = async (body) => {
   };
 };
 
+// ---------- Plan A / B / C (utils/planEntitlements.js) ----------
+
+const parseList = (v) => {
+  if (Array.isArray(v)) return v;
+  try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch (_) { return []; }
+};
+
+// the main category of a shop (token_based, inventory, pos, ...): from its shop type, or by its old business type
+const shopCategoryCode = async (userId) => {
+  const shop = await Shop.findByUserId(userId).catch(() => null);
+  const code = String(shop?.business_type || 'small_business').trim().toLowerCase();
+  const st = await resolveShopType(code).catch(() => null);
+  if (st?.category?.code) return st.category.code;
+  if (['small_business', 'cafe', 'tea'].includes(code)) return 'token_based';
+  if (['kirana_grocery', 'kirana', 'grocery', 'clothing_garments', 'clothing', 'garments'].includes(code)) return 'inventory';
+  if (['hotel_food', 'hotel', 'restaurant'].includes(code)) return 'pos';
+  return null;
+};
+
+/** null when this shop may buy the plan, else why not */
+const planNotForShop = async (userId, planRow) => {
+  const allowed = parseList(planRow?.allowed_categories);
+  if (!allowed.length) return null;
+  const cat = await shopCategoryCode(userId);
+  if (cat && allowed.includes(cat)) return null;
+  return `${planRow.name} is only for token-based shops (tea stalls, cafes, snack counters). Please choose another plan.`;
+};
+
+// A yearly plan runs a calendar year (or its months). The same plan again extends the one running; a different plan
+// starts today (an upgrade does not wait for the smaller plan to end).
+const tierPlanExpiry = async (userId, planId, months) => {
+  const rows = await query(
+    `SELECT expires_at FROM subscriptions WHERE user_id = ? AND plan_id = ? AND (payment_status = 'completed' OR payment_status IS NULL)
+       AND expires_at > CURRENT_TIMESTAMP ORDER BY expires_at DESC LIMIT 1`,
+    [userId, planId]
+  ).catch(() => []);
+  const base = rows?.[0]?.expires_at ? new Date(rows[0].expires_at) : new Date();
+  const end = new Date(base.getTime());
+  end.setMonth(end.getMonth() + (Number(months) || 12));
+  return end.toISOString();
+};
+
 // Step 1 of paying from the phone app: the server decides the price and opens a Razorpay order for it.
 export const createPaymentOrder = async (req, res, next) => {
   try {
@@ -73,6 +119,10 @@ export const createPaymentOrder = async (req, res, next) => {
       return res.status(400).json({ detail: resolved.error });
     }
     const { price, prints, planName } = resolved;
+    if (resolved.tier) {
+      const why = await planNotForShop(req.user.id, resolved.planRow);
+      if (why) return res.status(400).json({ detail: why, code: 'PLAN_NOT_FOR_SHOP' });
+    }
     if (!paymentsConfigured()) {
       console.error('❌ RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not set: cannot open a payment order');
       return res.status(503).json({ detail: 'Payment verification is not configured on the server.', code: 'NOT_CONFIGURED' });
@@ -116,6 +166,10 @@ export const createSubscription = async (req, res, next) => {
       return res.status(400).json({ detail: resolved.error });
     }
     const { planId, planName, price, prints, planType, durationMonths } = resolved;
+    if (resolved.tier) {
+      const why = await planNotForShop(req.user.id, resolved.planRow);
+      if (why) return res.status(400).json({ detail: why, code: 'PLAN_NOT_FOR_SHOP' });
+    }
 
     const paymentId = String(payment_id || '').trim();
     if (!paymentId) {
@@ -155,7 +209,7 @@ export const createSubscription = async (req, res, next) => {
     try {
       subscription = await Subscription.create({
         user_id: req.user.id,
-        user_name: req.user.name || 'Billqt Member',
+        user_name: req.user.name || 'BillQT Member',
         user_email: req.user.email,
         plan_id: planId,
         plan_type: planType,
@@ -164,7 +218,8 @@ export const createSubscription = async (req, res, next) => {
         amount: price,
         prints_count: prints,
         payment_id: paymentId,
-        payment_status: 'completed'
+        payment_status: 'completed',
+        ...(resolved.tier ? { expires_at: await tierPlanExpiry(req.user.id, planId, durationMonths) } : {})
       });
     } catch (createErr) {
       // The database refuses a second record for the same payment id
@@ -174,6 +229,7 @@ export const createSubscription = async (req, res, next) => {
       throw createErr;
     }
 
+    clearEntitlementsCache(req.user.id);
     const quota = await Subscription.getQuotaByUserId(req.user.id);
     console.log(`💳 Subscription recorded: user ${req.user.id} bought ${prints} prints for ₹${price}`);
 
@@ -246,6 +302,10 @@ export const claimOnboardingReward = async (req, res, next) => {
     // Pricing switched off (utils/features.js): no plan is needed.
     const before = await Subscription.getQuotaByUserId(userId);
     if (PRICING_ENABLED && before.isFreeTier) {
+      return res.status(402).json({ detail: 'Please choose a plan before finishing setup.', code: 'PLAN_REQUIRED' });
+    }
+    // yearly plans: a new account buys one before it can start
+    if (PLANS_ENABLED && (await getEntitlements(userId)).needs_plan) {
       return res.status(402).json({ detail: 'Please choose a plan before finishing setup.', code: 'PLAN_REQUIRED' });
     }
 

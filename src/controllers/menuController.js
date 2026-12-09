@@ -4,7 +4,7 @@ import MenuItem from '../models/MenuItem.js';
 import Shop from '../models/Shop.js';
 import Catalog from '../models/Catalog.js';
 import { catalogV2Enabled } from '../config/catalogV2.js';
-import { resolveShopType } from '../models/CatalogV2.js';
+import { resolveShopType, linkVisibilitySql } from '../models/CatalogV2.js';
 import { insert, queryOne } from '../config/database.js';
 import { v4 as uuidv4 } from 'uuid';
 import Inventory from '../models/Inventory.js';
@@ -235,9 +235,9 @@ export const createMenuItem = async (req, res, next) => {
                     `SELECT p.id, p.name FROM catalog_products p
                      WHERE LOWER(TRIM(p.name)) = LOWER(TRIM(?)) AND p.deleted_at IS NULL AND p.is_active
                        AND (EXISTS (SELECT 1 FROM product_shop_type_assignments a WHERE a.product_id = p.id AND a.shop_type_id = ?)
-                            OR (p.scope = 'common' AND p.business_category_id = ?))
+                            OR (p.scope = 'common' AND p.business_category_id = ?)${linkVisibilitySql(v2Type, 'p').sql})
                      LIMIT 1`,
-                    [name.trim(), v2Type.id, v2Type.business_category_id]
+                    [name.trim(), v2Type.id, v2Type.business_category_id, ...linkVisibilitySql(v2Type, 'p').params]
                 ).catch(() => null)
                 : await queryOne(
                     `SELECT id, name FROM ${tableName} WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1`,

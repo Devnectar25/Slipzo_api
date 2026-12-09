@@ -115,6 +115,63 @@ export default class Khata {
         return { month, customers: list, totals };
     }
 
+    /**
+     * Several months at once (Plan C's whole-year khata): for every customer and every month its opening, credit, paid
+     * and closing, plus the year's totals. months: "YYYY-MM", oldest first, one after another.
+     */
+    static async yearSummary(userId, months) {
+        const first = monthRange(months[0])[0];
+        const end = monthRange(months[months.length - 1])[1];
+        const customers = (await query('SELECT * FROM khata_customers WHERE user_id = ? ORDER BY name', [userId])) || [];
+        const before = (await query(
+            `SELECT customer_id, SUM(CASE WHEN kind = 'credit' THEN amount ELSE -amount END) AS bal
+             FROM khata_entries WHERE user_id = ? AND entry_date < ? GROUP BY customer_id`,
+            [userId, first]
+        )) || [];
+        const rows = (await query(
+            `SELECT customer_id, kind, amount, entry_date FROM khata_entries WHERE user_id = ? AND entry_date >= ? AND entry_date < ?`,
+            [userId, first, end]
+        )) || [];
+        const opening = new Map(before.map((r) => [r.customer_id, money(r.bal)]));
+        const moves = new Map(); // customer -> month -> { credit, paid }
+        for (const r of rows) {
+            const key = String(r.entry_date).slice(0, 7);
+            if (!moves.has(r.customer_id)) moves.set(r.customer_id, {});
+            const m = moves.get(r.customer_id);
+            m[key] = m[key] || { credit: 0, paid: 0 };
+            if (r.kind === 'credit') m[key].credit += Number(r.amount) || 0;
+            else m[key].paid += Number(r.amount) || 0;
+        }
+        const monthTotals = Object.fromEntries(months.map((k) => [k, { opening: 0, credit: 0, paid: 0, closing: 0 }]));
+        const list = customers.map((c) => {
+            let bal = opening.get(c.id) || 0;
+            const yearOpening = money(bal);
+            let credit = 0;
+            let paid = 0;
+            const byMonth = {};
+            for (const k of months) {
+                const mv = moves.get(c.id)?.[k] || { credit: 0, paid: 0 };
+                const row = { opening: money(bal), credit: money(mv.credit), paid: money(mv.paid), closing: money(bal + mv.credit - mv.paid) };
+                byMonth[k] = row;
+                for (const f of ['opening', 'credit', 'paid', 'closing']) monthTotals[k][f] += row[f];
+                bal = row.closing;
+                credit += mv.credit;
+                paid += mv.paid;
+            }
+            return { ...customerRow(c), opening: yearOpening, credit: money(credit), paid: money(paid), closing: money(bal), months: byMonth };
+        });
+        for (const k of months) for (const f of ['opening', 'credit', 'paid', 'closing']) monthTotals[k][f] = money(monthTotals[k][f]);
+        const totals = {
+            opening: money(list.reduce((a, c) => a + c.opening, 0)),
+            credit: money(list.reduce((a, c) => a + c.credit, 0)),
+            paid: money(list.reduce((a, c) => a + c.paid, 0)),
+            closing: money(list.reduce((a, c) => a + c.closing, 0)),
+            customers: list.length,
+            owing: list.filter((c) => c.closing > 0).length
+        };
+        return { months, customers: list, month_totals: monthTotals, totals };
+    }
+
     /** one customer's month: their opening balance and the month's entries, oldest first */
     static async customerMonth(userId, customerId, month) {
         const [from, to] = monthRange(month);

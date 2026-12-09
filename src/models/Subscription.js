@@ -1,5 +1,6 @@
 import { query } from '../config/database.js';
 import { v4 as uuidv4 } from 'uuid';
+import { getEntitlements, publicEntitlements } from '../utils/planEntitlements.js';
 
 class Subscription {
   static async create({
@@ -200,7 +201,11 @@ class Subscription {
       const totalPrints = hasActiveTimePlan ? Math.max(99999, baseFreePrints + purchasedPrints) : (baseFreePrints + purchasedPrints);
       const printsRemaining = hasActiveTimePlan ? 99999 : Math.max(0, totalPrints - usedPrints);
 
+      // what the shop's plan unlocks (Plan A / B / C; 'legacy' for accounts from before the plans)
+      const entitlements = publicEntitlements(await getEntitlements(userId));
+
       return {
+        entitlements,
         totalPrints,
         usedPrints,
         printsRemaining,

@@ -11,6 +11,7 @@ import Inventory, { isInventoryType } from '../models/Inventory.js';
 import Notification from '../models/Notification.js';
 import PrintLock, { billKey, tableKey, cleanHolder } from '../models/PrintLock.js';
 import { PRICING_ENABLED } from '../utils/features.js';
+import { billsVisibleFrom, assertFeature, PLANS_ENABLED, getEntitlements, analyticsMonths, planYearMonths, monthBounds, addMonths, currentMonthKey, gstMonths } from '../utils/planEntitlements.js';
 import Khata from '../models/Khata.js';
 
 const badRequest = (message) => Object.assign(new Error(message), { statusCode: 400 });
@@ -53,6 +54,7 @@ const shopDay = (at) => new Date((at ? new Date(at).getTime() : Date.now()) + 33
 const khataCustomerOf = async (req) => {
     const id = typeof req.body?.khata_customer_id === 'string' ? req.body.khata_customer_id.trim() : '';
     if (!id) return null;
+    await assertFeature(req.user.id, 'khata'); // khata is part of Plan B and Plan C only
     const customer = await Khata.findCustomer(req.user.id, id);
     if (!customer) throw Object.assign(new Error('That khata customer was not found. Please pick the customer again.'), { statusCode: 400 });
     return customer;
@@ -84,6 +86,22 @@ export const getBills = async (req, res, next) => {
             if (!Number.isNaN(fromDate.getTime()) && fromDate.getTime() <= now && now - fromDate.getTime() <= 25 * 60 * 60 * 1000) {
                 options.fromDate = fromDate.toISOString();
             }
+        }
+        // Yearly plans: bills only as far back as the plan's history goes (Plan A today, B this month, C this financial
+        // year). The app asks with its own `from` (the shop's local midnight / 1st / 1 April); anything earlier, or no
+        // `from` at all, is held to the plan's start. A few hours' slack covers the phone's time zone.
+        const floor = await billsVisibleFrom(req.user.id);
+        if (floor) {
+            const slack = 6 * 60 * 60 * 1000;
+            const asked = from ? new Date(String(from)) : null;
+            const ok = asked && !Number.isNaN(asked.getTime()) && asked.getTime() <= Date.now() && asked.getTime() >= floor.getTime() - slack;
+            options.fromDate = (ok ? asked : floor).toISOString();
+            delete options.daysLimit;
+        }
+        // to=<ISO>: bills made before it (History shows one month at a time: Jul, Aug, Sep...)
+        if (req.query.to) {
+            const toDate = new Date(String(req.query.to));
+            if (!Number.isNaN(toDate.getTime())) options.toDate = toDate.toISOString();
         }
         if (is_saved !== undefined) options.is_saved = is_saved === 'true' || is_saved === '1' || is_saved === true;
         if (saved_only !== undefined) options.is_saved = saved_only === 'true' || saved_only === '1' || saved_only === true;
@@ -288,7 +306,12 @@ export const getBill = async (req, res) => {
     if (!bill) {
         return res.status(404).json({ detail: 'Bill not found' });
     }
-    
+    // a bill older than the plan's history is not shown (it is kept; a bigger plan shows it again)
+    const floor = await billsVisibleFrom(req.user.id);
+    if (floor && bill.created_at && new Date(bill.created_at).getTime() < floor.getTime() - 6 * 60 * 60 * 1000) {
+        return res.status(403).json({ code: 'PLAN_HISTORY', detail: 'This bill is older than your plan\'s billing history. Upgrade your plan to see older bills.' });
+    }
+
     res.json(bill);
 };
 
@@ -445,6 +468,189 @@ export const releasePrint = async (req, res) => {
     if (holder && billId) await PrintLock.release(req.user.id, billKey(billId), holder);
     if (holder && table) await PrintLock.release(req.user.id, tableKey(table), holder);
     res.json({ ok: true });
+};
+
+/**
+ * GET /api/bills/analytics/month?month=YYYY-MM  (yearly plans: the dashboard's month analysis)
+ * One month: sales, bills, average bill, items sold, payment modes, top items, GST, every day's sales and the best day.
+ * Plus `rollup`: each month of the plan year as one total (Plan A's monthly revenue; the bills of past months are kept
+ * but not shown to Plan A). Plan A opens this month; Plan B / C any month of the plan year. Days are India days.
+ */
+export const getMonthAnalytics = async (req, res, next) => {
+    try {
+        const ent = PLANS_ENABLED ? await getEntitlements(req.user.id) : null;
+        const allowed = ent ? analyticsMonths(ent) : null;
+        if (!allowed) {
+            return res.status(403).json({ code: 'PLAN_FEATURE', feature: 'analytics', detail: 'The monthly analysis is part of the yearly plans. Choose a plan to see it.' });
+        }
+        const asked = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.month || '')) ? String(req.query.month) : allowed[allowed.length - 1];
+        if (!allowed.includes(asked)) {
+            return res.status(403).json({ code: 'PLAN_ANALYTICS_MONTH', detail: 'This month is not part of your plan\'s analysis. Upgrade your plan to see other months.', months: allowed });
+        }
+        const { start, end } = monthBounds(asked);
+        const yearMonths = planYearMonths(ent);
+        const yearStart = monthBounds(yearMonths[0]).start;
+        const yearEnd = monthBounds(yearMonths[yearMonths.length - 1]).end;
+        const [month, yearBills] = await Promise.all([
+            Bill.getDayAnalytics(req.user.id, start.toISOString(), end.toISOString(), { includeItems: true }),
+            query(
+                `SELECT total, created_at FROM saved_bills WHERE user_id = ? AND created_at >= ? AND created_at < ?
+                 UNION ALL
+                 SELECT total, created_at FROM print_bills WHERE user_id = ? AND created_at >= ? AND created_at < ?`,
+                [req.user.id, yearStart.toISOString(), yearEnd.toISOString(), req.user.id, yearStart.toISOString(), yearEnd.toISOString()]
+            ).catch(() => [])
+        ]);
+        const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+        const IST = 330 * 60 * 1000;
+        const dayOf = (at) => new Date(new Date(at).getTime() + IST).toISOString().slice(0, 10);
+
+        // every day of the month (up to today), with its sales and bills
+        const days = [];
+        const today = dayOf(Date.now());
+        for (let d = new Date(start.getTime()); d < end; d = new Date(d.getTime() + 86400000)) {
+            const key = dayOf(d);
+            if (key > today) break;
+            days.push({ date: key, total: 0, count: 0 });
+        }
+        const byDay = new Map(days.map((d) => [d.date, d]));
+        for (const b of month.bills || []) {
+            const d = byDay.get(dayOf(b.created_at));
+            if (d) { d.total += Number(b.total || 0); d.count += 1; }
+        }
+        days.forEach((d) => { d.total = r2(d.total); });
+        const best = days.reduce((a, d) => (d.total > (a?.total || 0) ? d : a), null);
+
+        // the plan year's months, one total each
+        const rollup = yearMonths.map((k) => ({ month: k, total: 0, count: 0 }));
+        const byMonth = new Map(rollup.map((m) => [m.month, m]));
+        for (const b of yearBills || []) {
+            const m = byMonth.get(dayOf(b.created_at).slice(0, 7));
+            if (m) { m.total += Number(b.total || 0); m.count += 1; }
+        }
+        rollup.forEach((m) => { m.total = r2(m.total); });
+
+        const { bills, ...summary } = month;
+        res.json({
+            month: asked,
+            ...summary,
+            active_days: days.filter((d) => d.count > 0).length,
+            days,
+            best_day: best && best.total > 0 ? best : null,
+            rollup,
+            allowed_months: allowed,
+            plan: { tier: ent.tier, name: ent.plan_name, period_start: ent.period_start || null }
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+/**
+ * GET /api/bills/analytics/period?range=3m|6m|year  (Plan C: the dashboard analysis over several months)
+ * 3m / 6m: this month and the months before it (3 or 6 in all). year: the plan year (it starts on the day the account
+ * was registered). Never before the registration day. Totals, payment modes, top items, GST, each month's sales and the
+ * best month.
+ */
+export const getPeriodAnalytics = async (req, res, next) => {
+    try {
+        const ent = PLANS_ENABLED ? await getEntitlements(req.user.id) : null;
+        if (!ent || !ent.analytics_ranges || ent.needs_plan) {
+            return res.status(403).json({ code: 'PLAN_FEATURE', feature: 'analytics_ranges', detail: 'The 3-month, 6-month and full-year analysis is part of Plan C. Upgrade your plan to see it.' });
+        }
+        const range = ['3m', '6m', 'year'].includes(String(req.query.range)) ? String(req.query.range) : 'year';
+        const current = currentMonthKey();
+        let months;
+        if (range === 'year') months = planYearMonths(ent);
+        else {
+            const n = range === '3m' ? 3 : 6;
+            months = Array.from({ length: n }, (_, i) => addMonths(current, i - (n - 1)));
+        }
+        const registered = ent.registered_at ? new Date(ent.registered_at) : null;
+        let start = monthBounds(months[0]).start;
+        if (registered && !Number.isNaN(registered.getTime()) && registered > start) {
+            start = registered;
+            months = months.filter((k) => monthBounds(k).end > registered);
+        }
+        if (range === 'year' && ent.period_start && new Date(ent.period_start) > start) start = new Date(ent.period_start);
+        const end = new Date(Math.min(monthBounds(current).end.getTime(), Date.now() + 60 * 1000));
+
+        const summary = await Bill.getDayAnalytics(req.user.id, start.toISOString(), end.toISOString(), { includeItems: true });
+        const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+        const IST = 330 * 60 * 1000;
+        const monthOfBill = (at) => new Date(new Date(at).getTime() + IST).toISOString().slice(0, 7);
+        const byMonth = months.map((k) => ({ month: k, total: 0, count: 0 }));
+        const index = new Map(byMonth.map((m) => [m.month, m]));
+        for (const b of summary.bills || []) {
+            const m = index.get(monthOfBill(b.created_at));
+            if (m) { m.total += Number(b.total || 0); m.count += 1; }
+        }
+        byMonth.forEach((m) => { m.total = r2(m.total); });
+        const best = byMonth.reduce((a, m) => (m.total > (a?.total || 0) ? m : a), null);
+        const { bills, ...totals } = summary;
+        res.json({
+            range,
+            from: start.toISOString(),
+            to: end.toISOString(),
+            ...totals,
+            months: byMonth,
+            active_months: byMonth.filter((m) => m.count > 0).length,
+            best_month: best && best.total > 0 ? best : null,
+            plan: { tier: ent.tier, name: ent.plan_name, period_start: ent.period_start || null }
+        });
+    } catch (err) {
+        next(err);
+    }
+};
+
+/**
+ * GET /api/bills/gst-report?month=YYYY-MM | ?range=year   (yearly plans: Plan B last month, Plan C the plan year)
+ * Taxable value, CGST, SGST and GST in total and by rate, one row per month, and every bill with GST.
+ */
+export const getGstReport = async (req, res, next) => {
+    try {
+        const ent = PLANS_ENABLED ? await getEntitlements(req.user.id) : null;
+        const months = ent ? gstMonths(ent) : null;
+        if (!months) {
+            return res.status(403).json({ code: 'PLAN_FEATURE', feature: 'gst_report', detail: 'The GST report is part of Plan B and Plan C. Upgrade your plan to see it.' });
+        }
+        const wantYear = req.query.range === 'year';
+        if (wantYear && ent.gst_months !== 'year') {
+            return res.status(403).json({ code: 'PLAN_FEATURE', feature: 'gst_year', detail: 'The whole-year GST report is part of Plan C. Upgrade your plan to see it.', months });
+        }
+        let month = null;
+        let start;
+        let end;
+        if (wantYear) {
+            start = monthBounds(months[0]).start;
+            end = monthBounds(months[months.length - 1]).end;
+            const registered = ent.period_start ? new Date(ent.period_start) : null;
+            if (registered && registered > start) start = registered;
+        } else {
+            month = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.month || '')) ? String(req.query.month) : months[months.length - 1];
+            if (!months.includes(month)) {
+                return res.status(403).json({ code: 'PLAN_GST_MONTH', detail: 'This month is not part of your plan\'s GST report. Upgrade your plan to see other months.', months });
+            }
+            ({ start, end } = monthBounds(month));
+        }
+        end = new Date(Math.min(end.getTime(), Date.now() + 60 * 1000));
+        const [report, shop] = await Promise.all([
+            Bill.getGstReport(req.user.id, start.toISOString(), end.toISOString()),
+            Shop.findByUserId(req.user.id).catch(() => null)
+        ]);
+        res.json({
+            period: wantYear ? 'year' : 'month',
+            month,
+            from: start.toISOString(),
+            to: end.toISOString(),
+            shop: { name: shop?.name || '', gstin: shop?.gstin || '', address: shop?.address || '', phone: shop?.phone || '' },
+            ...report,
+            allowed_months: months,
+            can_year: ent.gst_months === 'year',
+            can_download: ent.downloads === 'gst' || ent.downloads === 'all'
+        });
+    } catch (err) {
+        next(err);
+    }
 };
 
 export const getBillStats = async (req, res) => {

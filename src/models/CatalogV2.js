@@ -1,5 +1,5 @@
 import { query, queryOne, isPostgres } from '../config/database.js';
-import { catalogV2Enabled, catalogV2TablesReady, shopTypeColumnReady, pickGroup } from '../config/catalogV2.js';
+import { catalogV2Enabled, catalogV2TablesReady, shopTypeColumnReady, linkedCategoriesReady, shopTypeLinksReady, pickGroup } from '../config/catalogV2.js';
 
 // Reads of the dynamic catalog (docs/multi-business-architecture.md §4). Only used when catalogV2Enabled() says so;
 // models/Catalog.js and models/UserMenuItem.js keep the old SQL otherwise.
@@ -23,7 +23,7 @@ const ALIASES = {
 
 let typesCache = { at: 0, list: null, loading: null };
 
-const shapeType = (r, categories) => {
+const shapeType = (r, categories, links = []) => {
     const cat = categories.get(r.business_category_id) || {};
     return {
         id: r.id,
@@ -41,6 +41,11 @@ const shapeType = (r, categories) => {
         legacy_table: r.legacy_table || null,
         category: { id: cat.id, code: cat.code, name: cat.name, name_i18n: parseJson(cat.name_i18n, {}), sort_order: Number(cat.sort_order) || 0, is_active: truthy(cat.is_active) },
         business_category_id: r.business_category_id,
+        // what shows after this type's own products, in this order: { kind: 'category' | 'shop_type', id }
+        links: links
+            .filter((l) => l.shop_type_id === r.id && !(l.kind === 'category' && l.source_id === r.business_category_id)
+                && !(l.kind === 'shop_type' && l.source_id === r.id))
+            .map((l) => ({ kind: l.kind, id: l.source_id })),
         features: {
             inventory: truthy(r.has_inventory),
             tables: truthy(r.has_tables),
@@ -58,7 +63,14 @@ export async function loadShopTypes({ fresh = false } = {}) {
             const cats = (await query('SELECT * FROM business_categories')) || [];
             const categories = new Map(cats.map((c) => [c.id, c]));
             const rows = (await query('SELECT * FROM shop_types ORDER BY sort_order, name')) || [];
-            const list = rows.map((r) => shapeType(r, categories));
+            let links = [];
+            if (await shopTypeLinksReady()) {
+                links = (await query('SELECT * FROM shop_type_links ORDER BY sort_order, created_at').catch(() => [])) || [];
+            } else if (await linkedCategoriesReady()) {
+                links = ((await query('SELECT * FROM shop_type_linked_categories ORDER BY sort_order, created_at').catch(() => [])) || [])
+                    .map((l) => ({ shop_type_id: l.shop_type_id, kind: 'category', source_id: l.business_category_id }));
+            }
+            const list = rows.map((r) => shapeType(r, categories, links));
             typesCache = { at: Date.now(), list, loading: null };
             return list;
         } catch (e) {
@@ -221,9 +233,50 @@ export async function catalogForShopType(userId, businessType, search = '', cate
         LEFT JOIN user_menu_items umi ON umi.menu_item_id = x.id AND umi.user_id = ?`;
     const rows = (await query(sql, [st.id, ...params, st.business_category_id, ...params, st.id, userId])) || [];
 
+    // Section 3: what the admin linked to this type, one source after another (a whole main category, or another shop
+    // type's products), leaving out any already shown above (same id or same name)
+    const sources = await linkSources(st);
+    const sourceByKey = new Map();
+    if (sources.length) {
+        const seenIds = new Set(rows.map((r) => r.id));
+        const seenNames = new Set(rows.map((r) => String(r.name || '').trim().toLowerCase()));
+        for (const [rank, src] of sources.entries()) {
+            const where = src.kind === 'category'
+                ? 'p.business_category_id = ?'
+                : `(EXISTS (SELECT 1 FROM product_shop_type_assignments la WHERE la.product_id = p.id AND la.shop_type_id = ?)
+                    OR (p.scope = 'common' AND p.business_category_id = ?))`;
+            const whereParams = src.kind === 'category' ? [src.id] : [src.id, src.business_category_id];
+            const order = src.kind === 'category'
+                ? 'p.sort_order'
+                : 'COALESCE((SELECT la.sort_order FROM product_shop_type_assignments la WHERE la.product_id = p.id AND la.shop_type_id = ?), 100000 + p.sort_order)';
+            const more = (await query(
+                `SELECT x.*, umi.id AS user_menu_item_id, umi.custom_price AS user_price, umi.barcode_active AS user_barcode_active
+                 FROM (
+                    SELECT ${cols}, 3 AS section, ${order} AS section_order
+                    FROM catalog_products p
+                    WHERE ${where} AND p.is_active AND p.deleted_at IS NULL${extra}
+                 ) x
+                 LEFT JOIN user_menu_items umi ON umi.menu_item_id = x.id AND umi.user_id = ?`,
+                [...(src.kind === 'category' ? [] : [src.id]), ...whereParams, ...params, userId]
+            )) || [];
+            const key = `${src.kind}:${src.id}`;
+            sourceByKey.set(key, src);
+            for (const r of more) {
+                const name = String(r.name || '').trim().toLowerCase();
+                if (seenIds.has(r.id) || seenNames.has(name)) continue;
+                seenIds.add(r.id);
+                seenNames.add(name);
+                r.linked_rank = rank;
+                r.linked_key = key;
+                rows.push(r);
+            }
+        }
+    }
+
     // inside a section: the admin's order first; products left at 0 keep today's order (newest day, then barcode)
     rows.sort((a, b) => {
         if (Number(a.section) !== Number(b.section)) return Number(a.section) - Number(b.section);
+        if ((a.linked_rank || 0) !== (b.linked_rank || 0)) return (a.linked_rank || 0) - (b.linked_rank || 0);
         const oa = Number(a.section_order) || 0;
         const ob = Number(b.section_order) || 0;
         if (oa !== ob) return oa - ob;
@@ -260,12 +313,66 @@ export async function catalogForShopType(userId, businessType, search = '', cate
             user_menu_item_id: r.user_menu_item_id || null,
             user_price: set(r.user_price) ? Number(r.user_price) : null,
             business_type: st.code,
-            section: Number(r.section) === 1 ? 'dedicated' : 'common',
+            section: Number(r.section) === 1 ? 'dedicated' : (Number(r.section) === 3 ? 'linked' : 'common'),
+            // packed goods (shown whole, on white) or not (food photos fill the picture): from where the product comes
+            pack_photo: Number(r.section) === 3 && sourceByKey.get(r.linked_key)
+                ? Boolean(sourceByKey.get(r.linked_key).inventory)
+                : Boolean(st.features.inventory),
+            ...(Number(r.section) === 3 && sourceByKey.get(r.linked_key)
+                ? { section_category: sourceByKey.get(r.linked_key) }
+                : {}),
             group: group ? { id: group.id, code: group.code, name: group.name, name_i18n: group.name_i18n, icon: group.icon } : null,
             unit: r.unit || null,
             gst_rate: set(r.gst_rate) ? Number(r.gst_rate) : null
         };
     });
+}
+
+/**
+ * What a shop type shows after its own products, in the admin's order, leaving out switched-off or deleted ones:
+ * { kind, id, code, name, name_i18n, icon, image_url, business_category_id }
+ */
+export async function linkSources(st) {
+    const links = st?.links || [];
+    if (!links.length) return [];
+    const catIds = links.filter((l) => l.kind === 'category').map((l) => l.id);
+    const cats = catIds.length
+        ? (await query(
+            `SELECT id, code, name, name_i18n, icon, is_active, default_has_inventory FROM business_categories WHERE id IN (${catIds.map(() => '?').join(', ')})`,
+            catIds
+        )) || []
+        : [];
+    const catById = new Map(cats.filter((c) => truthy(c.is_active)).map((c) => [c.id, c]));
+    const types = await loadShopTypes();
+    const out = [];
+    for (const l of links) {
+        if (l.kind === 'category') {
+            const c = catById.get(l.id);
+            if (c) out.push({ kind: 'category', id: c.id, code: c.code, name: c.name, name_i18n: parseJson(c.name_i18n, {}), icon: c.icon || '', image_url: '', business_category_id: c.id, inventory: truthy(c.default_has_inventory) });
+        } else {
+            const t = types.find((x) => x.id === l.id && !x.deleted && x.is_active);
+            if (t) out.push({ kind: 'shop_type', id: t.id, code: t.code, name: t.name, name_i18n: t.name_i18n, icon: t.icon, image_url: t.image_url, business_category_id: t.business_category_id, inventory: t.features.inventory });
+        }
+    }
+    return out;
+}
+
+/** SQL (" OR …") and its values: product `a` is shown to shop type st through one of its links */
+export function linkVisibilitySql(st, a = 'p') {
+    const cats = (st?.links || []).filter((l) => l.kind === 'category').map((l) => l.id);
+    const typeIds = (st?.links || []).filter((l) => l.kind === 'shop_type').map((l) => l.id);
+    const all = typeIds.length ? (cachedShopTypes() || []) : [];
+    const typeCats = [...new Set(typeIds.map((id) => all.find((t) => t.id === id)?.business_category_id).filter(Boolean))];
+    let sql = '';
+    const params = [];
+    const qs = (list) => list.map(() => '?').join(', ');
+    if (cats.length) { sql += ` OR ${a}.business_category_id IN (${qs(cats)})`; params.push(...cats); }
+    if (typeIds.length) {
+        sql += ` OR EXISTS (SELECT 1 FROM product_shop_type_assignments la WHERE la.product_id = ${a}.id AND la.shop_type_id IN (${qs(typeIds)}))`;
+        params.push(...typeIds);
+    }
+    if (typeCats.length) { sql += ` OR (${a}.scope = 'common' AND ${a}.business_category_id IN (${qs(typeCats)}))`; params.push(...typeCats); }
+    return { sql, params };
 }
 
 /** a ready-made product by barcode (any category), else one of the shop's own items: same use as Catalog.findByBarcode */

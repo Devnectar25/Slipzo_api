@@ -21,7 +21,7 @@ export function reminderFor(quota) {
         if (d === 3) return { key: `plan_expiry:${end}:3`, title: 'Your plan ends in 3 days', body: `Your ${plan} ends on ${end}. Recharge now to keep billing without a break.` };
         if (d === 1) return { key: `plan_expiry:${end}:1`, title: 'Last day tomorrow', body: `Your ${plan} ends tomorrow. Recharge today to avoid any interruption.` };
         if (d === 0) return { key: `plan_expiry:${end}:0`, title: 'Your plan ends today', body: `Your ${plan} ends today. Recharge now to keep printing bills.` };
-        if (d < 0 && d >= -2) return { key: `plan_expired:${end}`, title: 'Your plan has ended', body: `Your ${plan} has ended. Recharge to continue billing with Billqt.` };
+        if (d < 0 && d >= -2) return { key: `plan_expired:${end}`, title: 'Your plan has ended', body: `Your ${plan} has ended. Recharge to continue billing with BillQT.` };
         return null;
     }
     // print packs (the free starter prints included once a plan has been bought or the reward claimed)
