@@ -101,7 +101,7 @@ export default class MenuItem {
             FROM menu_items mi
             LEFT JOIN user_menu_items umi 
                 ON mi.id = umi.menu_item_id AND umi.user_id = ?
-            WHERE (mi.is_available IS NOT FALSE)
+            WHERE (mi.is_available IS NOT FALSE) AND mi.user_id IS NULL
         `;
         const params = [userId];
 
@@ -131,7 +131,7 @@ export default class MenuItem {
      */
     static async findAllAdmin({ search = '', category = 'all', page = 1, limit = 100 } = {}) {
         await ensureDeletedColumn();
-        let whereClause = ` WHERE deleted_at IS NULL`;
+        let whereClause = ` WHERE deleted_at IS NULL AND user_id IS NULL`;
         const params = [];
 
         if (search && search.trim()) {
@@ -277,6 +277,12 @@ export default class MenuItem {
     }
 
     static async deleteMaster(id) {
+        // Never allow master catalog delete to touch a shop owner's private custom item
+        const existing = await queryOne('SELECT id, user_id FROM menu_items WHERE id = ?', [id]);
+        if (!existing || existing.user_id) {
+            return { deleted: false, softDeleted: false };
+        }
+
         // Safe check: If any user has this in user_menu_items, soft-deactivate instead of hard deleting
         const refCheck = await queryOne('SELECT count(*) as cnt FROM user_menu_items WHERE menu_item_id = ?', [id]);
         const refCount = refCheck ? (refCheck.cnt || refCheck.count || 0) : 0;
