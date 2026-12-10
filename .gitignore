@@ -144,6 +144,11 @@ ehthumbs.db
 
 
 
-# Firebase service account for push notifications (never commit; use FIREBASE_SERVICE_ACCOUNT in .env)
+# Firebase service account & signing/TLS secrets (never commit; use env vars)
 *firebase-adminsdk*.json
 *service-account*.json
+google-services.json
+*.pem
+*.key
+*.p12
+*.jks

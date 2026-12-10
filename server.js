@@ -49,24 +49,12 @@ app.use(helmet({
 // Behind Vercel/another proxy, req.ip is the proxy unless told to trust it; without this every user shares one rate limit
 app.set('trust proxy', 1);
 
-const limiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 1000,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { detail: 'Too many requests, please try again later.' }
-});
-app.use('/api', limiter);
-
-// Compression
-app.use(compression());
-
-// CORS configuration
-const envOrigins = process.env.FRONTEND_URL 
-    ? process.env.FRONTEND_URL.split(',').map(url => url.trim()) 
+// CORS configuration (mounted before rate limiting so preflight OPTIONS and 429/403 responses still carry proper CORS headers)
+const envOrigins = process.env.FRONTEND_URL
+    ? process.env.FRONTEND_URL.split(',').map((url) => url.trim().replace(/\/+$/, '')).filter(Boolean)
     : [];
 
-const allowedOrigins = [
+const allowedOrigins = Array.from(new Set([
     'http://localhost:3000',
     'http://127.0.0.1:3000',
     'http://localhost:5173',
@@ -75,8 +63,10 @@ const allowedOrigins = [
     'https://slipzo.in',
     'https://www.slipzo.in',
     'https://billqt.vercel.app',
+    'https://billqt.com',
+    'https://www.billqt.com',
     ...envOrigins
-].filter(Boolean);
+]));
 
 // In production, restrict local origins to exact Capacitor WebView origins; allow localhost dev ports only in non-prod
 const isLocalOrigin = (origin) => {
@@ -99,12 +89,25 @@ const corsOptions = {
     },
     credentials: true,
     maxAge: 86400,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'X-Billqt-Branch']
+    optionsSuccessStatus: 204,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'X-Billqt-Branch', 'X-Requested-With', 'Accept']
 };
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
+
+const limiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 1000,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { detail: 'Too many requests, please try again later.' }
+});
+app.use('/api', limiter);
+
+// Compression
+app.use(compression());
 
 // Middleware
 app.use(cookieParser());
