@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import { query, queryOne, insert, update } from '../config/database.js';
+import { query, queryOne, insert, update, isPostgres } from '../config/database.js';
 import { normalizeUnit } from '../utils/units.js';
 import { normalizeGstRate } from '../utils/gst.js';
 import { catalogV2Enabled } from '../config/catalogV2.js';
@@ -16,6 +16,7 @@ const JOINS = `
             LEFT JOIN kirana_store ks ON umi.menu_item_id = ks.id`;
 
 function source(v2) {
+    const trueLit = isPostgres() ? 'TRUE' : '1';
     const col = (field, fallback, cpField = field) =>
         `COALESCE(${[...(v2 ? [`cp.${cpField}`] : []), ...LEGACY.map((a) => `${a}.${field}`), fallback].join(', ')})`;
     const ownCategory = `CASE WHEN mi.user_id IS NOT NULL AND LOWER(TRIM(mi.category)) NOT IN (
@@ -40,7 +41,7 @@ function source(v2) {
                 ${col('description', "''")} as description,
                 ${col('barcode', "''")} as barcode,
                 ${col('barcode_type', "'INTERNAL'")} as barcode_type,
-                ${col('is_available', 'true', 'is_active')} as is_available,
+                CASE WHEN mi.user_id IS NOT NULL THEN ${trueLit} ELSE ${col('is_available', trueLit, 'is_active')} END as is_available,
                 ${col('price', '0')} as catalog_price`
     };
 }
