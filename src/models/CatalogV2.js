@@ -407,6 +407,15 @@ export async function mirrorLegacyProduct(legacyTable, id) {
         const r = await queryOne(`SELECT * FROM ${legacyTable} WHERE id = ?`, [id]);
         const now = new Date().toISOString();
         const existing = await queryOne('SELECT id, business_category_id FROM catalog_products WHERE id = ?', [id]);
+        if (r?.deleted_at) {
+            if (existing) {
+                await query(
+                    'UPDATE catalog_products SET deleted_at = ?, is_active = ?, updated_at = ? WHERE id = ?',
+                    [r.deleted_at, bool(false), now, id]
+                );
+            }
+            return;
+        }
         if (!r) {
             // deleted from the old table: hidden here too (soft delete, nothing removed)
             if (existing) await query('UPDATE catalog_products SET deleted_at = ?, is_active = ?, updated_at = ? WHERE id = ?', [now, bool(false), now, id]);

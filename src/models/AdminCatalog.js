@@ -15,6 +15,29 @@ export const CATALOG_TYPES = {
 const COLUMNS = 'id, name, price, category, image_url, description, is_available, barcode, barcode_type, created_at, updated_at';
 
 const bool = (v) => (isPostgres() ? Boolean(v) : (v ? 1 : 0));
+let deletedColumnMigration;
+
+const ensureDeletedColumns = () => {
+    if (!deletedColumnMigration) {
+        deletedColumnMigration = (async () => {
+            for (const table of new Set(Object.values(CATALOG_TYPES).map(({ table }) => table))) {
+                if (isPostgres()) {
+                    await query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS deleted_at TEXT`);
+                    continue;
+                }
+                try {
+                    await query(`ALTER TABLE ${table} ADD COLUMN deleted_at TEXT`);
+                } catch (err) {
+                    if (!/duplicate column/i.test(err?.message || '')) throw err;
+                }
+            }
+        })().catch((err) => {
+            deletedColumnMigration = null;
+            throw err;
+        });
+    }
+    return deletedColumnMigration;
+};
 
 const row = (r, type) => ({
     id: r.id,
@@ -42,17 +65,19 @@ export default class AdminCatalog {
 
     /** number of products in each category, for the tabs */
     static async counts() {
+        await ensureDeletedColumns();
         const out = {};
         for (const [type, { table }] of Object.entries(CATALOG_TYPES)) {
-            const r = await queryOne(`SELECT COUNT(*) AS total FROM ${table}`).catch(() => null);
+            const r = await queryOne(`SELECT COUNT(*) AS total FROM ${table} WHERE deleted_at IS NULL`).catch(() => null);
             out[type] = Number(r?.total || r?.count || 0);
         }
         return out;
     }
 
     static async list(type, { search = '', category = 'all', status = 'all', page = 1, limit = 50 } = {}) {
+        await ensureDeletedColumns();
         const { table } = AdminCatalog.config(type);
-        let where = ' WHERE 1=1';
+        let where = ' WHERE deleted_at IS NULL';
         const params = [];
         if (search.trim()) {
             where += ' AND (LOWER(name) LIKE LOWER(?) OR LOWER(category) LIKE LOWER(?) OR LOWER(barcode) LIKE LOWER(?))';
@@ -73,7 +98,7 @@ export default class AdminCatalog {
             `SELECT ${COLUMNS} FROM ${table}${where} ORDER BY created_at DESC LIMIT ${safeLimit} OFFSET ${(safePage - 1) * safeLimit}`,
             params
         );
-        const cats = await query(`SELECT DISTINCT category FROM ${table} WHERE category IS NOT NULL ORDER BY category`).catch(() => []);
+        const cats = await query(`SELECT DISTINCT category FROM ${table} WHERE category IS NOT NULL AND deleted_at IS NULL ORDER BY category`).catch(() => []);
         return {
             items: (rows || []).map((r) => row(r, type)),
             total,
@@ -85,8 +110,9 @@ export default class AdminCatalog {
     }
 
     static async find(type, id) {
+        await ensureDeletedColumns();
         const { table } = AdminCatalog.config(type);
-        const r = await queryOne(`SELECT ${COLUMNS} FROM ${table} WHERE id = ?`, [id]);
+        const r = await queryOne(`SELECT ${COLUMNS} FROM ${table} WHERE id = ? AND deleted_at IS NULL`, [id]);
         return r ? row(r, type) : null;
     }
 
@@ -166,7 +192,8 @@ export default class AdminCatalog {
         const ref = await queryOne('SELECT COUNT(*) AS cnt FROM user_menu_items WHERE menu_item_id = ?', [id]);
         const shopsUsing = Number(ref?.cnt || ref?.count || 0);
         if (shopsUsing > 0) {
-            await query(`UPDATE ${table} SET is_available = ?, updated_at = ? WHERE id = ?`, [bool(false), new Date().toISOString(), id]);
+            const now = new Date().toISOString();
+            await query(`UPDATE ${table} SET is_available = ?, deleted_at = ?, updated_at = ? WHERE id = ?`, [bool(false), now, now, id]);
             await mirrorLegacyProduct(table, id);
             return { deleted: true, softDeleted: true, shopsUsing };
         }
